@@ -8643,6 +8643,2904 @@ safe-buffer/index.js:
   g.ExplorerConvertUI = { attach };
 })(globalThis);
 </script>
+    <script>/* Key-aligned structured table diff, merge planner, and HTML/CSV report generator. */
+(function (root) {
+  'use strict';
+
+  const KEY_HINT_RE = /^(?:id|uid|uuid|sku|code|key|pk|no|num|编号|主键|学号|工号|订单号|代码)$/i;
+  const KEY_SEP = '\x00';
+
+  function norm(value, opts) {
+    let s = value === null || value === undefined ? '' : String(value);
+    if (opts?.trimWhitespace) s = s.trim();
+    if (opts?.ignoreCase) s = s.toLowerCase();
+    return s;
+  }
+
+  function rawStr(value) {
+    return value === null || value === undefined ? '' : String(value);
+  }
+
+  function makeRowObject(headers, cells) {
+    const obj = Object.create(null);
+    for (let i = 0; i < headers.length; i++) {
+      obj[headers[i]] = rawStr(cells[i]);
+    }
+    return obj;
+  }
+
+  function isUniqueColumn(rows, colIdx) {
+    if (!rows.length) return false;
+    const seen = new Set();
+    for (let i = 0; i < rows.length; i++) {
+      const v = rawStr(rows[i][colIdx]).trim();
+      if (!v || seen.has(v)) return false;
+      seen.add(v);
+    }
+    return true;
+  }
+
+  function suggestKeyColumns(left, right) {
+    const rightSet = new Set(right.headers);
+    const common = left.headers.filter((h) => h && rightSet.has(h));
+    if (!common.length) return [];
+
+    const scored = common.map((h) => {
+      const li = left.headers.indexOf(h);
+      const ri = right.headers.indexOf(h);
+      const uniqueBoth = isUniqueColumn(left.rows, li) && isUniqueColumn(right.rows, ri);
+      const hinted = KEY_HINT_RE.test(h.trim());
+      const score = (uniqueBoth ? 100 : 0) + (hinted ? 20 : 0);
+      return { h, score };
+    });
+    scored.sort((a, b) => b.score - a.score);
+    return [scored[0].h];
+  }
+
+  function buildIndex(table, keyColumns, opts) {
+    const colIndices = keyColumns.map((k) => table.headers.indexOf(k));
+    const groups = new Map();
+    let duplicates = 0;
+
+    for (let i = 0; i < table.rows.length; i++) {
+      const cells = table.rows[i];
+      const keyValues = colIndices.map((idx) => (idx >= 0 ? rawStr(cells[idx]) : ''));
+      const baseKey = keyValues.map((v) => norm(v, opts)).join(KEY_SEP);
+      let list = groups.get(baseKey);
+      if (!list) {
+        list = [];
+        groups.set(baseKey, list);
+      } else {
+        duplicates++;
+      }
+      list.push({ index: i, cells, keyValues });
+    }
+    return { groups, duplicates };
+  }
+
+  function compare(left, right, options = {}) {
+    const opts = {
+      trimWhitespace: Boolean(options.trimWhitespace),
+      ignoreCase: Boolean(options.ignoreCase),
+    };
+    const rightHeaderSet = new Set(right.headers);
+    const leftHeaderSet = new Set(left.headers);
+    const commonColumns = left.headers.filter((h) => rightHeaderSet.has(h));
+    const leftOnlyColumns = left.headers.filter((h) => !rightHeaderSet.has(h));
+    const rightOnlyColumns = right.headers.filter((h) => !leftHeaderSet.has(h));
+
+    const keyColumns =
+      Array.isArray(options.keyColumns) && options.keyColumns.length
+        ? options.keyColumns.filter((k) => leftHeaderSet.has(k) && rightHeaderSet.has(k))
+        : suggestKeyColumns(left, right);
+
+    if (!keyColumns.length) {
+      throw new Error('左右两表没有共同的主键列，请先选择或确认表头列名。');
+    }
+
+    const keySet = new Set(keyColumns);
+    const compareCols = commonColumns.filter((c) => !keySet.has(c));
+    const leftIdxMap = new Map(left.headers.map((h, i) => [h, i]));
+    const rightIdxMap = new Map(right.headers.map((h, i) => [h, i]));
+
+    const leftIndex = buildIndex(left, keyColumns, opts);
+    const rightIndex = buildIndex(right, keyColumns, opts);
+
+    const allKeys = [];
+    const seenKeys = new Set();
+    for (const k of leftIndex.groups.keys()) {
+      seenKeys.add(k);
+      allKeys.push(k);
+    }
+    for (const k of rightIndex.groups.keys()) {
+      if (!seenKeys.has(k)) {
+        seenKeys.add(k);
+        allKeys.push(k);
+      }
+    }
+
+    const items = [];
+    let added = 0,
+      removed = 0,
+      modified = 0,
+      unchanged = 0,
+      totalChangedCells = 0;
+
+    let seq = 0;
+    for (const baseKey of allKeys) {
+      const lList = leftIndex.groups.get(baseKey) || [];
+      const rList = rightIndex.groups.get(baseKey) || [];
+      const pairs = Math.max(lList.length, rList.length);
+
+      for (let p = 0; p < pairs; p++) {
+        const lEntry = lList[p] || null;
+        const rEntry = rList[p] || null;
+        const keyValues = (lEntry || rEntry).keyValues;
+        const suffix = pairs > 1 ? ` (#${p + 1})` : '';
+        const keyDisplay = keyValues.join(' · ') + suffix;
+
+        if (lEntry && rEntry) {
+          const changes = [];
+          for (const col of compareCols) {
+            const lv = rawStr(lEntry.cells[leftIdxMap.get(col)]);
+            const rv = rawStr(rEntry.cells[rightIdxMap.get(col)]);
+            if (norm(lv, opts) !== norm(rv, opts)) {
+              changes.push({ column: col, left: lv, right: rv });
+            }
+          }
+          const kind = changes.length ? 'modified' : 'unchanged';
+          if (kind === 'modified') {
+            modified++;
+            totalChangedCells += changes.length;
+          } else {
+            unchanged++;
+          }
+          items.push({
+            id: 'd' + ++seq,
+            kind,
+            keyValues,
+            keyDisplay,
+            leftIndex: lEntry.index,
+            rightIndex: rEntry.index,
+            leftRow: makeRowObject(left.headers, lEntry.cells),
+            rightRow: makeRowObject(right.headers, rEntry.cells),
+            changes,
+          });
+        } else if (rEntry) {
+          added++;
+          items.push({
+            id: 'd' + ++seq,
+            kind: 'added',
+            keyValues,
+            keyDisplay,
+            leftIndex: -1,
+            rightIndex: rEntry.index,
+            leftRow: null,
+            rightRow: makeRowObject(right.headers, rEntry.cells),
+            changes: [],
+          });
+        } else if (lEntry) {
+          removed++;
+          items.push({
+            id: 'd' + ++seq,
+            kind: 'removed',
+            keyValues,
+            keyDisplay,
+            leftIndex: lEntry.index,
+            rightIndex: -1,
+            leftRow: makeRowObject(left.headers, lEntry.cells),
+            rightRow: null,
+            changes: [],
+          });
+        }
+      }
+    }
+
+    return {
+      leftName: left.name || '当前表',
+      rightName: right.name || '对比表',
+      keyColumns,
+      compareColumns: compareCols,
+      commonColumns,
+      leftOnlyColumns,
+      rightOnlyColumns,
+      options: opts,
+      summary: {
+        added,
+        removed,
+        modified,
+        unchanged,
+        totalChangedCells,
+        leftRows: left.rows.length,
+        rightRows: right.rows.length,
+        leftDuplicates: leftIndex.duplicates,
+        rightDuplicates: rightIndex.duplicates,
+      },
+      items,
+    };
+  }
+
+  function buildMergePlan(diffResult, selectedIds) {
+    const wanted = new Set(selectedIds || []);
+    const updates = [];
+    const inserts = [];
+    const deletes = [];
+
+    for (const item of diffResult.items) {
+      if (!wanted.has(item.id)) continue;
+      if (item.kind === 'modified') {
+        updates.push({
+          id: item.id,
+          leftIndex: item.leftIndex,
+          keyValues: item.keyValues,
+          changes: item.changes.map((c) => ({ column: c.column, value: c.right, previous: c.left })),
+        });
+      } else if (item.kind === 'added') {
+        const valuesByColumn = Object.create(null);
+        for (const col of diffResult.commonColumns) {
+          valuesByColumn[col] = item.rightRow[col] ?? '';
+        }
+        inserts.push({
+          id: item.id,
+          keyValues: item.keyValues,
+          valuesByColumn,
+        });
+      } else if (item.kind === 'removed') {
+        deletes.push({
+          id: item.id,
+          leftIndex: item.leftIndex,
+          keyValues: item.keyValues,
+        });
+      }
+    }
+
+    // Sort deletes descending so row removals by index remain stable.
+    deletes.sort((a, b) => b.leftIndex - a.leftIndex);
+    return { updates, inserts, deletes, total: updates.length + inserts.length + deletes.length };
+  }
+
+  function escHtml(s) {
+    return String(s ?? '').replace(
+      /[&<>"']/g,
+      (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c],
+    );
+  }
+
+  function csvCell(s) {
+    const v = String(s ?? '');
+    return /[",\r\n]/.test(v) ? '"' + v.replaceAll('"', '""') + '"' : v;
+  }
+
+  function toCsvReport(diffResult) {
+    const kindLabel = {
+      modified: '修改',
+      added: '新增',
+      removed: '缺失',
+      unchanged: '相同',
+    };
+    const headers = [
+      '状态',
+      `主键 (${diffResult.keyColumns.join(' + ')})`,
+      '变更列',
+      '左侧原值',
+      '右侧新值',
+    ];
+    const lines = [headers.map(csvCell).join(',')];
+
+    for (const item of diffResult.items) {
+      if (item.kind === 'unchanged') continue;
+      if (item.kind === 'modified') {
+        for (const c of item.changes) {
+          lines.push(
+            [kindLabel[item.kind], item.keyDisplay, c.column, c.left, c.right]
+              .map(csvCell)
+              .join(','),
+          );
+        }
+      } else if (item.kind === 'added') {
+        const summary = diffResult.compareColumns
+          .map((c) => `${c}=${item.rightRow[c] ?? ''}`)
+          .join('; ');
+        lines.push([kindLabel[item.kind], item.keyDisplay, '(整行新增)', '', summary].map(csvCell).join(','));
+      } else if (item.kind === 'removed') {
+        const summary = diffResult.compareColumns
+          .map((c) => `${c}=${item.leftRow[c] ?? ''}`)
+          .join('; ');
+        lines.push([kindLabel[item.kind], item.keyDisplay, '(整行缺失)', summary, ''].map(csvCell).join(','));
+      }
+    }
+    return '\uFEFF' + lines.join('\r\n') + '\r\n';
+  }
+
+  function toHtmlReport(diffResult) {
+    const s = diffResult.summary;
+    const kindText = { modified: '修改', added: '新增', removed: '缺失' };
+    const changedItems = diffResult.items.filter((i) => i.kind !== 'unchanged');
+    const rowsHtml = changedItems
+      .map((item) => {
+        let detail = '';
+        if (item.kind === 'modified') {
+          detail = item.changes
+            .map(
+              (c) =>
+                `<div class="chg"><strong>${escHtml(c.column)}</strong>: <del>${escHtml(c.left)}</del> → <ins>${escHtml(c.right)}</ins></div>`,
+            )
+            .join('');
+        } else if (item.kind === 'added') {
+          detail = diffResult.compareColumns
+            .map((c) => `<span class="kv"><b>${escHtml(c)}</b>=${escHtml(item.rightRow[c] ?? '')}</span>`)
+            .join(' ');
+        } else {
+          detail = diffResult.compareColumns
+            .map((c) => `<span class="kv"><b>${escHtml(c)}</b>=${escHtml(item.leftRow[c] ?? '')}</span>`)
+            .join(' ');
+        }
+        return `<tr class="k-${item.kind}"><td><span class="badge b-${item.kind}">${kindText[item.kind]}</span></td><td class="key">${escHtml(item.keyDisplay)}</td><td>${detail}</td></tr>`;
+      })
+      .join('\n');
+
+    return `<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>表格差异报告 · ${escHtml(diffResult.leftName)} vs ${escHtml(diffResult.rightName)}</title>
+<style>
+  body { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; margin: 24px; color: #1e2433; background: #f8fafc; }
+  h1 { font-size: 20px; margin: 0 0 6px; }
+  .meta { color: #5b6478; font-size: 13px; margin-bottom: 16px; }
+  .cards { display: flex; gap: 12px; flex-wrap: wrap; margin-bottom: 18px; }
+  .card { background: #fff; border: 1px solid #e2e8f0; border-radius: 8px; padding: 10px 16px; min-width: 110px; }
+  .card strong { display: block; font-size: 20px; }
+  .card span { font-size: 12px; color: #64748b; }
+  table { width: 100%; border-collapse: collapse; background: #fff; border: 1px solid #e2e8f0; font-size: 13px; }
+  th, td { border: 1px solid #e2e8f0; padding: 8px 10px; text-align: left; vertical-align: top; }
+  th { background: #f1f5f9; color: #334155; }
+  .key { font-family: ui-monospace, Consolas, monospace; white-space: nowrap; }
+  .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; }
+  .b-modified { background: #fef3c7; color: #92400e; }
+  .b-added { background: #dcfce7; color: #166534; }
+  .b-removed { background: #fee2e2; color: #991b1b; }
+  .k-added { background: #f0fdf4; }
+  .k-removed { background: #fef2f2; }
+  .chg { margin: 2px 0; }
+  del { background: #fee2e2; color: #991b1b; text-decoration: line-through; padding: 0 3px; border-radius: 3px; }
+  ins { background: #dcfce7; color: #166534; text-decoration: none; padding: 0 3px; border-radius: 3px; }
+  .kv { display: inline-block; margin-right: 10px; color: #475569; }
+</style>
+</head>
+<body>
+<h1>结构化表格差异报告</h1>
+<div class="meta">当前表：<strong>${escHtml(diffResult.leftName)}</strong> (${s.leftRows} 行) ⇄ 对比表：<strong>${escHtml(diffResult.rightName)}</strong> (${s.rightRows} 行) · 主键：<strong>${escHtml(diffResult.keyColumns.join(' + '))}</strong></div>
+<div class="cards">
+  <div class="card"><strong>${s.modified}</strong><span>修改行 (${s.totalChangedCells} 格)</span></div>
+  <div class="card"><strong>${s.added}</strong><span>右侧新增行</span></div>
+  <div class="card"><strong>${s.removed}</strong><span>左侧缺失行</span></div>
+  <div class="card"><strong>${s.unchanged}</strong><span>完全相同行</span></div>
+</div>
+<table>
+  <thead><tr><th style="width:72px">状态</th><th style="width:180px">主键 (${escHtml(diffResult.keyColumns.join(' + '))})</th><th>差异明细</th></tr></thead>
+  <tbody>${rowsHtml || '<tr><td colspan="3">两表在共同列上完全一致，没有发现差异。</td></tr>'}</tbody>
+</table>
+</body>
+</html>`;
+  }
+
+  const api = {
+    suggestKeyColumns,
+    compare,
+    buildMergePlan,
+    toCsvReport,
+    toHtmlReport,
+  };
+
+  root.ExplorerTableDiff = api;
+  if (typeof module !== 'undefined' && module.exports) {
+    module.exports = api;
+  }
+})(typeof globalThis !== 'undefined' ? globalThis : window);
+</script>
+    <script>/* Interactive key-aligned table diff, selective merge, and report export modal. */
+(function (g) {
+  'use strict';
+
+  const esc = (s) =>
+    String(s ?? '').replace(
+      /[&<>"']/g,
+      (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c],
+    );
+
+  const getLoc = () => {
+    const l = (g.XJYI18n?.locale || document.documentElement?.lang || '').toLowerCase();
+    if (l.startsWith('en')) return 'en';
+    if (l.startsWith('ja')) return 'ja';
+    if (l.includes('tw') || l.includes('hk') || l.includes('hant')) return 'zh-TW';
+    return 'zh-CN';
+  };
+  const UI_STRINGS = {
+    'zh-TW': {
+      '⇄ 主键对比…': '⇄ 主鍵比對…',
+      主键对齐表格对比与合并: '主鍵對齊表格比對與合併',
+      '选择对比文件 (CSV / Excel)…': '選擇比對檔案 (CSV / Excel)…',
+      '筛选主键或内容…': '篩選主鍵或內容…',
+      忽略首尾空格: '忽略首尾空白',
+      忽略大小写: '忽略大小寫',
+      全选可见差异: '全選可見差異',
+      清空勾选: '清空勾選',
+      '导出 HTML 报告': '匯出 HTML 報告',
+      '导出 CSV 报告': '匯出 CSV 報告',
+      合并选中项到当前表: '合併選中項到目前表格',
+      状态: '狀態',
+      修改: '修改',
+      新增: '新增',
+      缺失: '缺失',
+      相同: '相同',
+    },
+    ja: {
+      '⇄ 主键对比…': '⇄ 主キー比較…',
+      主键对齐表格对比与合并: '主キー揃えテーブル比較・マージ',
+      '选择对比文件 (CSV / Excel)…': '比較ファイルを選択 (CSV / Excel)…',
+      '筛选主键或内容…': '主キーや値を絞り込み…',
+      忽略首尾空格: '前後の空白を無視',
+      忽略大小写: '大文字・小文字を無視',
+      全选可见差异: '表示中の差分をすべて選択',
+      清空勾选: '選択解除',
+      '导出 HTML 报告': 'HTML レポート出力',
+      '导出 CSV 报告': 'CSV レポート出力',
+      合并选中项到当前表: '選択した差分を現在の表へマージ',
+      状态: '状態',
+      修改: '変更',
+      新增: '追加',
+      缺失: '削除',
+      相同: '一致',
+    },
+  };
+  const t = (zh, en) => {
+    const loc = getLoc();
+    if (loc === 'en') return en;
+    return UI_STRINGS[loc]?.[zh] ?? zh;
+  };
+
+  function ensureStyles() {
+    if (document.getElementById('xjy-table-diff-style')) return;
+    const style = document.createElement('style');
+    style.id = 'xjy-table-diff-style';
+    style.textContent = `
+      #tablediffdialog {
+        width: min(1060px, 94vw);
+        max-height: 88vh;
+        padding: 0;
+        border: 1px solid #d5dbe8;
+        border-radius: 12px;
+        background: #fff;
+        color: #1e2433;
+        box-shadow: 0 24px 60px rgba(15, 23, 42, 0.24);
+      }
+      #tablediffdialog::backdrop { background: rgba(15, 23, 42, 0.42); }
+      .tdiff-shell { display: flex; flex-direction: column; max-height: 88vh; }
+      .tdiff-head {
+        display: flex; align-items: center; justify-content: space-between;
+        padding: 14px 18px; border-bottom: 1px solid #e6eaf2; background: #f8fafd;
+        cursor: move;
+      }
+      .tdiff-head h2 { margin: 0; font-size: 16px; font-weight: 600; }
+      .tdiff-head button { border: 0; background: transparent; font-size: 20px; cursor: pointer; color: #64748b; padding: 0 6px; }
+      .tdiff-body { padding: 14px 18px; overflow: auto; display: flex; flex-direction: column; gap: 12px; flex: 1; min-height: 0; }
+      .tdiff-row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; font-size: 13px; }
+      .tdiff-source-box {
+        display: flex; flex-wrap: wrap; gap: 10px; align-items: center;
+        padding: 10px 12px; border: 1px dashed #cbd5e1; border-radius: 8px; background: #f8fafc;
+      }
+      .tdiff-source-box.dragover { border-color: #2563eb; background: #eff6ff; }
+      .tdiff-keys { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; font-size: 12px; }
+      .tdiff-key-chip {
+        display: inline-flex; align-items: center; gap: 4px;
+        padding: 3px 8px; border: 1px solid #d5dbe8; border-radius: 999px; background: #fff; cursor: pointer;
+      }
+      .tdiff-key-chip:has(input:checked) { border-color: #2563eb; background: #eff6ff; color: #1d4ed8; font-weight: 600; }
+      .tdiff-pills { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+      .tdiff-pill {
+        border: 1px solid #d5dbe8; background: #fff; border-radius: 999px;
+        padding: 4px 10px; font-size: 12px; cursor: pointer; color: #334155;
+      }
+      .tdiff-pill.active { background: #1e293b; border-color: #1e293b; color: #fff; }
+      .tdiff-warn { font-size: 12px; color: #92400e; background: #fffbeb; border: 1px solid #fde68a; padding: 6px 10px; border-radius: 6px; }
+      .tdiff-err { font-size: 12px; color: #991b1b; background: #fef2f2; border: 1px solid #fecaca; padding: 6px 10px; border-radius: 6px; }
+      .tdiff-table-wrap { border: 1px solid #e2e8f0; border-radius: 8px; overflow: auto; max-height: 46vh; min-height: 160px; background: #fff; }
+      .tdiff-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+      .tdiff-table th, .tdiff-table td { border-bottom: 1px solid #edf2f7; padding: 7px 9px; text-align: left; vertical-align: top; }
+      .tdiff-table th { position: sticky; top: 0; background: #f1f5f9; z-index: 2; color: #475569; font-weight: 600; }
+      .tdiff-badge { display: inline-block; padding: 2px 7px; border-radius: 999px; font-size: 11px; font-weight: 600; white-space: nowrap; }
+      .tdiff-b-modified { background: #fef3c7; color: #92400e; }
+      .tdiff-b-added { background: #dcfce7; color: #166534; }
+      .tdiff-b-removed { background: #fee2e2; color: #991b1b; }
+      .tdiff-b-unchanged { background: #f1f5f9; color: #64748b; }
+      .tdiff-key { font-family: ui-monospace, Consolas, monospace; white-space: nowrap; }
+      .tdiff-chg { margin: 2px 0; line-height: 1.45; }
+      .tdiff-chg del { background: #fee2e2; color: #991b1b; padding: 0 3px; border-radius: 3px; text-decoration: line-through; }
+      .tdiff-chg ins { background: #dcfce7; color: #166534; padding: 0 3px; border-radius: 3px; text-decoration: none; }
+      .tdiff-kv { display: inline-block; margin-right: 8px; color: #475569; }
+      .tdiff-foot {
+        display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between;
+        padding: 12px 18px; border-top: 1px solid #e6eaf2; background: #f8fafd;
+      }
+      .tdiff-foot-group { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+      .tdiff-btn {
+        border: 1px solid #cbd5e1; background: #fff; color: #1e293b; border-radius: 6px;
+        padding: 6px 12px; font-size: 13px; cursor: pointer;
+      }
+      .tdiff-btn:hover:not(:disabled) { background: #f1f5f9; }
+      .tdiff-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+      .tdiff-btn.primary { background: #2563eb; border-color: #2563eb; color: #fff; }
+      .tdiff-btn.primary:hover:not(:disabled) { background: #1d4ed8; }
+      .tdiff-empty { padding: 36px 16px; text-align: center; color: #64748b; font-size: 13px; }
+    `;
+    document.head.append(style);
+  }
+
+  function downloadText(filename, text, mime) {
+    const url = URL.createObjectURL(new Blob([text], { type: mime }));
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+  }
+
+  async function parseExternalFile(file) {
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    const name = file.name;
+    if (/\.(?:xlsx|xls)$/i.test(name)) {
+      if (!g.ExcelVendor?.XLSX) {
+        throw new Error(t('当前页面未加载 Excel 解析库。', 'Excel parser is not loaded.'));
+      }
+      const wb = g.ExcelVendor.XLSX.read(bytes, { type: 'array', raw: false });
+      const sheets = wb.SheetNames.map((sheetName) => {
+        const ws = wb.Sheets[sheetName];
+        const aoa = g.ExcelVendor.XLSX.utils.sheet_to_json(ws, {
+          header: 1,
+          defval: '',
+          raw: false,
+        });
+        const headers = (aoa[0] || []).map((h, i) => String(h ?? '').trim() || `Col${i + 1}`);
+        const rows = aoa.slice(1).map((r) => headers.map((_, i) => String(r[i] ?? '')));
+        return { id: sheetName, label: sheetName, table: { name: `${name} · ${sheetName}`, headers, rows } };
+      });
+      if (!sheets.length) throw new Error(t('工作簿中没有可对比的工作表。', 'No worksheet found.'));
+      return { name, sheets };
+    }
+    // CSV / TSV / text
+    if (!g.CsvCore) {
+      throw new Error(t('当前页面未加载 CSV 解析库。', 'CSV parser is not loaded.'));
+    }
+    const decoded = g.CsvCore.decode(bytes, 'auto');
+    const delimiter = /\.tsv$/i.test(name) ? '\t' : g.CsvCore.detectDelimiter(decoded.text);
+    const records = g.CsvCore.parse(decoded.text, delimiter).filter(
+      (r) => !(r.values.length === 1 && r.values[0] === ''),
+    );
+    if (!records.length) throw new Error(t('对比文件为空。', 'Comparison file is empty.'));
+    const headers = records[0].values.map((h, i) => String(h ?? '').trim() || `Col${i + 1}`);
+    const rows = records.slice(1).map((r) => headers.map((_, i) => String(r.values[i] ?? '')));
+    return {
+      name,
+      sheets: [{ id: 'csv', label: name, table: { name, headers, rows } }],
+    };
+  }
+
+  function attach(config) {
+    if (!config?.after || !g.ExplorerTableDiff) return null;
+    ensureStyles();
+
+    const trigger = document.createElement('button');
+    trigger.id = 'tablediffbtn';
+    trigger.type = 'button';
+    trigger.textContent = t('⇄ 主键对比…', '⇄ Key Diff…');
+    trigger.title = t(
+      '按主键列对比另一份表格（CSV / Excel / 同库其他表），支持勾选合并与导出差异报告',
+      'Compare by key column(s) against another table (CSV / Excel / peer table), merge selected changes, or export report',
+    );
+    config.after.after(trigger);
+
+    let dialog = document.getElementById('tablediffdialog');
+    if (!dialog) {
+      dialog = document.createElement('dialog');
+      dialog.id = 'tablediffdialog';
+      dialog.innerHTML = `
+        <div class="tdiff-shell">
+          <div class="tdiff-head dialoghead">
+            <h2 id="tdiff-title"></h2>
+            <button type="button" id="tdiff-close" aria-label="关闭">×</button>
+          </div>
+          <div class="tdiff-body">
+            <div class="tdiff-source-box" id="tdiff-dropzone">
+              <strong id="tdiff-left-name"></strong>
+              <span>⇄</span>
+              <button type="button" class="tdiff-btn" id="tdiff-pick">${t('选择对比文件 (CSV / Excel)…', 'Pick Comparison File (CSV / Excel)…')}</button>
+              <input type="file" id="tdiff-file" accept=".csv,.tsv,.xlsx,.xls,.txt" hidden />
+              <select id="tdiff-peer" hidden></select>
+              <select id="tdiff-sheet" hidden></select>
+              <span id="tdiff-right-name" style="color:#64748b"></span>
+            </div>
+            <div id="tdiff-error" class="tdiff-err" hidden></div>
+            <div class="tdiff-keys" id="tdiff-keys" hidden></div>
+            <div class="tdiff-row" id="tdiff-controls" hidden>
+              <div class="tdiff-pills" id="tdiff-pills"></div>
+              <input id="tdiff-search" placeholder="${t('筛选主键或内容…', 'Filter key or value…')}" style="padding:4px 8px;border:1px solid #cbd5e1;border-radius:6px;font-size:12px" />
+              <label><input type="checkbox" id="tdiff-trim" /> ${t('忽略首尾空格', 'Trim spaces')}</label>
+              <label><input type="checkbox" id="tdiff-icase" /> ${t('忽略大小写', 'Ignore case')}</label>
+            </div>
+            <div id="tdiff-warn" class="tdiff-warn" hidden></div>
+            <div class="tdiff-table-wrap" id="tdiff-wrap">
+              <div class="tdiff-empty">${t('请选择或拖入另一份 CSV / Excel 文件，或选择同工作簿/同数据库中的另一张表开始按主键对比。', 'Select or drop a CSV / Excel file, or pick another sheet/table to start key-aligned diff.')}</div>
+            </div>
+          </div>
+          <div class="tdiff-foot">
+            <div class="tdiff-foot-group">
+              <button type="button" class="tdiff-btn" id="tdiff-sel-all" disabled>${t('全选可见差异', 'Select visible')}</button>
+              <button type="button" class="tdiff-btn" id="tdiff-sel-clear" disabled>${t('清空勾选', 'Clear')}</button>
+              <span id="tdiff-sel-info" style="font-size:12px;color:#64748b"></span>
+            </div>
+            <div class="tdiff-foot-group">
+              <button type="button" class="tdiff-btn" id="tdiff-export-html" disabled>${t('导出 HTML 报告', 'Export HTML')}</button>
+              <button type="button" class="tdiff-btn" id="tdiff-export-csv" disabled>${t('导出 CSV 报告', 'Export CSV')}</button>
+              <button type="button" class="tdiff-btn primary" id="tdiff-merge" disabled>${t('合并选中项到当前表', 'Merge Selected')}</button>
+            </div>
+          </div>
+        </div>
+      `;
+      document.body.append(dialog);
+    }
+
+    const q = (id) => dialog.querySelector('#' + id);
+
+    let leftSnap = null;
+    let rightSheets = [];
+    let rightTable = null;
+    let selectedKeys = [];
+    let filterKind = 'diff';
+    let diffResult = null;
+    let checkedIds = new Set();
+    let renderLimit = 400;
+
+    function showError(msg) {
+      const el = q('tdiff-error');
+      el.hidden = !msg;
+      el.textContent = msg || '';
+    }
+
+    function filteredItems() {
+      if (!diffResult) return [];
+      const term = (q('tdiff-search').value || '').trim().toLowerCase();
+      return diffResult.items.filter((item) => {
+        if (filterKind === 'diff' && item.kind === 'unchanged') return false;
+        if (filterKind !== 'diff' && filterKind !== 'all' && item.kind !== filterKind) return false;
+        if (!term) return true;
+        if (item.keyDisplay.toLowerCase().includes(term)) return true;
+        if (
+          item.changes.some(
+            (c) =>
+              c.column.toLowerCase().includes(term) ||
+              c.left.toLowerCase().includes(term) ||
+              c.right.toLowerCase().includes(term),
+          )
+        )
+          return true;
+        const row = item.rightRow || item.leftRow;
+        return row ? Object.values(row).some((v) => String(v).toLowerCase().includes(term)) : false;
+      });
+    }
+
+    function updateMergeButton() {
+      const count = checkedIds.size;
+      const canMerge = Boolean(leftSnap?.canMerge && diffResult && count > 0);
+      q('tdiff-merge').disabled = !canMerge;
+      q('tdiff-merge').textContent = count
+        ? t(`合并选中项到当前表 (${count})`, `Merge Selected (${count})`)
+        : t('合并选中项到当前表', 'Merge Selected');
+      q('tdiff-sel-info').textContent = !leftSnap?.canMerge && leftSnap?.mergeHint
+        ? leftSnap.mergeHint
+        : count
+          ? t(`已勾选 ${count} 行差异`, `${count} diff rows selected`)
+          : '';
+    }
+
+    function renderDiffTable() {
+      const wrap = q('tdiff-wrap');
+      if (!diffResult) {
+        wrap.innerHTML = `<div class="tdiff-empty">${t('请选择或拖入对比表格开始对比。', 'Select or drop a comparison table.')}</div>`;
+        q('tdiff-sel-all').disabled = q('tdiff-sel-clear').disabled = true;
+        q('tdiff-export-html').disabled = q('tdiff-export-csv').disabled = true;
+        updateMergeButton();
+        return;
+      }
+
+      const s = diffResult.summary;
+      const pills = [
+        ['diff', t(`全部差异 (${s.modified + s.added + s.removed})`, `All Diffs (${s.modified + s.added + s.removed})`)],
+        ['modified', t(`已修改 (${s.modified})`, `Modified (${s.modified})`)],
+        ['added', t(`右侧新增 (${s.added})`, `Added (${s.added})`)],
+        ['removed', t(`左侧缺失 (${s.removed})`, `Removed (${s.removed})`)],
+        ['all', t(`全部 (${diffResult.items.length})`, `All (${diffResult.items.length})`)],
+      ];
+      q('tdiff-pills').innerHTML = pills
+        .map(
+          ([k, label]) =>
+            `<button type="button" class="tdiff-pill${filterKind === k ? ' active' : ''}" data-kind="${k}">${esc(label)}</button>`,
+        )
+        .join('');
+      for (const b of q('tdiff-pills').querySelectorAll('[data-kind]')) {
+        b.onclick = () => {
+          filterKind = b.dataset.kind;
+          renderLimit = 400;
+          renderDiffTable();
+        };
+      }
+
+      const warns = [];
+      if (s.leftDuplicates || s.rightDuplicates) {
+        warns.push(
+          t(
+            `检测到重复主键值（左侧 ${s.leftDuplicates} 条、右侧 ${s.rightDuplicates} 条），已按出现顺序配对。建议勾选更多列作为联合主键。`,
+            `Duplicate keys found (left: ${s.leftDuplicates}, right: ${s.rightDuplicates}), paired in order. Consider adding another key column.`,
+          ),
+        );
+      }
+      if (diffResult.leftOnlyColumns.length) {
+        warns.push(t(`仅左侧有的列：${diffResult.leftOnlyColumns.join('、')}`, `Left-only columns: ${diffResult.leftOnlyColumns.join(', ')}`));
+      }
+      if (diffResult.rightOnlyColumns.length) {
+        warns.push(t(`仅右侧有的列：${diffResult.rightOnlyColumns.join('、')}`, `Right-only columns: ${diffResult.rightOnlyColumns.join(', ')}`));
+      }
+      q('tdiff-warn').hidden = !warns.length;
+      q('tdiff-warn').textContent = warns.join(' ｜ ');
+
+      const list = filteredItems();
+      q('tdiff-sel-all').disabled = list.every((i) => i.kind === 'unchanged');
+      q('tdiff-sel-clear').disabled = checkedIds.size === 0;
+      q('tdiff-export-html').disabled = false;
+      q('tdiff-export-csv').disabled = false;
+
+      if (!list.length) {
+        wrap.innerHTML = `<div class="tdiff-empty">${t('当前筛选条件下没有差异记录。', 'No diff rows match the current filter.')}</div>`;
+        updateMergeButton();
+        return;
+      }
+
+      const kindLabel = {
+        modified: t('修改', 'Modified'),
+        added: t('新增', 'Added'),
+        removed: t('缺失', 'Removed'),
+        unchanged: t('相同', 'Same'),
+      };
+      const slice = list.slice(0, renderLimit);
+      const rowsHtml = slice
+        .map((item) => {
+          const mergeable = item.kind !== 'unchanged';
+          const checked = mergeable && checkedIds.has(item.id) ? ' checked' : '';
+          let detail = '';
+          if (item.kind === 'modified') {
+            detail = item.changes
+              .map(
+                (c) =>
+                  `<div class="tdiff-chg"><strong>${esc(c.column)}</strong>: <del>${esc(c.left)}</del> → <ins>${esc(c.right)}</ins></div>`,
+              )
+              .join('');
+          } else if (item.kind === 'added') {
+            detail = diffResult.compareColumns
+              .slice(0, 8)
+              .map((c) => `<span class="tdiff-kv"><b>${esc(c)}</b>=${esc(item.rightRow[c] ?? '')}</span>`)
+              .join('');
+          } else if (item.kind === 'removed') {
+            detail = diffResult.compareColumns
+              .slice(0, 8)
+              .map((c) => `<span class="tdiff-kv"><b>${esc(c)}</b>=${esc(item.leftRow[c] ?? '')}</span>`)
+              .join('');
+          } else {
+            detail = `<span style="color:#94a3b8">${t('所有共同列完全一致', 'All common columns match')}</span>`;
+          }
+          return `<tr>
+            <td style="width:32px">${mergeable ? `<input type="checkbox" data-diff-id="${item.id}"${checked}>` : ''}</td>
+            <td style="width:68px"><span class="tdiff-badge tdiff-b-${item.kind}">${kindLabel[item.kind]}</span></td>
+            <td class="tdiff-key">${esc(item.keyDisplay)}</td>
+            <td>${detail}</td>
+          </tr>`;
+        })
+        .join('');
+
+      const moreBtn =
+        list.length > renderLimit
+          ? `<div style="padding:10px;text-align:center"><button type="button" class="tdiff-btn" id="tdiff-more">${t(`显示更多（已显示 ${slice.length} / ${list.length}）`, `Show more (${slice.length} / ${list.length})`)}</button></div>`
+          : '';
+
+      wrap.innerHTML = `<table class="tdiff-table">
+        <thead><tr>
+          <th style="width:32px"></th>
+          <th style="width:68px">${t('状态', 'Status')}</th>
+          <th style="width:170px">${esc(t('主键：', 'Key: ') + diffResult.keyColumns.join(' + '))}</th>
+          <th>${t('差异明细（左侧原值 → 右侧新值）', 'Diff Details (Left → Right)')}</th>
+        </tr></thead>
+        <tbody>${rowsHtml}</tbody>
+      </table>${moreBtn}`;
+
+      for (const cb of wrap.querySelectorAll('input[data-diff-id]')) {
+        cb.onchange = () => {
+          if (cb.checked) checkedIds.add(cb.dataset.diffId);
+          else checkedIds.delete(cb.dataset.diffId);
+          q('tdiff-sel-clear').disabled = checkedIds.size === 0;
+          updateMergeButton();
+        };
+      }
+      const more = wrap.querySelector('#tdiff-more');
+      if (more) {
+        more.onclick = () => {
+          renderLimit += 400;
+          renderDiffTable();
+        };
+      }
+      updateMergeButton();
+    }
+
+    function runCompare() {
+      showError('');
+      if (!leftSnap || !rightTable) {
+        diffResult = null;
+        renderDiffTable();
+        return;
+      }
+      const rightSet = new Set(rightTable.headers);
+      const common = leftSnap.headers.filter((h) => h && rightSet.has(h));
+      if (!common.length) {
+        q('tdiff-keys').hidden = true;
+        q('tdiff-controls').hidden = true;
+        diffResult = null;
+        showError(
+          t(
+            '左右两表没有任何相同的列名，无法按主键对齐对比。请检查两表首行表头是否一致。',
+            'No common column headers found between left and right tables.',
+          ),
+        );
+        renderDiffTable();
+        return;
+      }
+
+      if (!selectedKeys.length || !selectedKeys.every((k) => common.includes(k))) {
+        selectedKeys = g.ExplorerTableDiff.suggestKeyColumns(leftSnap, rightTable);
+      }
+
+      q('tdiff-keys').hidden = false;
+      q('tdiff-keys').innerHTML =
+        `<span>${t('主键列（可多选联合主键）：', 'Key column(s):')}</span>` +
+        common
+          .map(
+            (col) =>
+              `<label class="tdiff-key-chip"><input type="checkbox" value="${esc(col)}"${selectedKeys.includes(col) ? ' checked' : ''}>${esc(col)}</label>`,
+          )
+          .join('');
+      for (const cb of q('tdiff-keys').querySelectorAll('input[type="checkbox"]')) {
+        cb.onchange = () => {
+          const picked = [...q('tdiff-keys').querySelectorAll('input:checked')].map((i) => i.value);
+          if (!picked.length) {
+            cb.checked = true;
+            return;
+          }
+          selectedKeys = picked;
+          checkedIds.clear();
+          runCompare();
+        };
+      }
+
+      q('tdiff-controls').hidden = false;
+      try {
+        diffResult = g.ExplorerTableDiff.compare(leftSnap, rightTable, {
+          keyColumns: selectedKeys,
+          trimWhitespace: q('tdiff-trim').checked,
+          ignoreCase: q('tdiff-icase').checked,
+        });
+        checkedIds.clear();
+        renderLimit = 400;
+        renderDiffTable();
+      } catch (err) {
+        diffResult = null;
+        showError(err.message);
+        renderDiffTable();
+      }
+    }
+
+    async function loadRightFile(file) {
+      showError('');
+      try {
+        const parsed = await parseExternalFile(file);
+        rightSheets = parsed.sheets;
+        const sheetSel = q('tdiff-sheet');
+        if (rightSheets.length > 1) {
+          sheetSel.hidden = false;
+          sheetSel.innerHTML = rightSheets
+            .map((s, i) => `<option value="${i}">${esc(s.label)}</option>`)
+            .join('');
+          sheetSel.onchange = () => {
+            rightTable = rightSheets[Number(sheetSel.value)]?.table || null;
+            q('tdiff-right-name').textContent = rightTable ? rightTable.name : '';
+            selectedKeys = [];
+            runCompare();
+          };
+        } else {
+          sheetSel.hidden = true;
+        }
+        rightTable = rightSheets[0].table;
+        q('tdiff-right-name').textContent = rightTable.name;
+        if (!q('tdiff-peer').hidden) q('tdiff-peer').value = '';
+        selectedKeys = [];
+        runCompare();
+      } catch (err) {
+        showError(err.message);
+      }
+    }
+
+    q('tdiff-close').onclick = () => dialog.close();
+    q('tdiff-pick').onclick = () => q('tdiff-file').click();
+    q('tdiff-file').onchange = () => {
+      const f = q('tdiff-file').files[0];
+      if (f) loadRightFile(f);
+      q('tdiff-file').value = '';
+    };
+    const dz = q('tdiff-dropzone');
+    dz.addEventListener('dragover', (e) => {
+      if (e.dataTransfer?.types?.includes('Files')) {
+        e.preventDefault();
+        dz.classList.add('dragover');
+      }
+    });
+    dz.addEventListener('dragleave', () => dz.classList.remove('dragover'));
+    dz.addEventListener('drop', (e) => {
+      dz.classList.remove('dragover');
+      if (e.dataTransfer?.files?.length) {
+        e.preventDefault();
+        e.stopPropagation();
+        loadRightFile(e.dataTransfer.files[0]);
+      }
+    });
+    q('tdiff-search').oninput = () => renderDiffTable();
+    q('tdiff-trim').onchange = () => runCompare();
+    q('tdiff-icase').onchange = () => runCompare();
+    q('tdiff-sel-all').onclick = () => {
+      for (const item of filteredItems()) {
+        if (item.kind !== 'unchanged') checkedIds.add(item.id);
+      }
+      q('tdiff-sel-clear').disabled = checkedIds.size === 0;
+      renderDiffTable();
+    };
+    q('tdiff-sel-clear').onclick = () => {
+      checkedIds.clear();
+      q('tdiff-sel-clear').disabled = true;
+      renderDiffTable();
+    };
+    q('tdiff-export-html').onclick = () => {
+      if (!diffResult) return;
+      const base = (diffResult.leftName || 'table').replace(/\.[^.]+$/, '');
+      downloadText(`${base}-diff-report.html`, g.ExplorerTableDiff.toHtmlReport(diffResult), 'text/html;charset=utf-8');
+      config.report?.(t('已导出 HTML 差异报告。', 'HTML diff report exported.'));
+    };
+    q('tdiff-export-csv').onclick = () => {
+      if (!diffResult) return;
+      const base = (diffResult.leftName || 'table').replace(/\.[^.]+$/, '');
+      downloadText(`${base}-diff-report.csv`, g.ExplorerTableDiff.toCsvReport(diffResult), 'text/csv;charset=utf-8');
+      config.report?.(t('已导出 CSV 差异报告。', 'CSV diff report exported.'));
+    };
+    q('tdiff-merge').onclick = async () => {
+      if (!diffResult || !checkedIds.size || !config.applyMerge) return;
+      const plan = g.ExplorerTableDiff.buildMergePlan(diffResult, checkedIds);
+      if (!plan.total) return;
+      try {
+        await config.applyMerge(plan, diffResult);
+        // Re-snapshot current table and re-compare so merged items immediately show as matched!
+        leftSnap = config.snapshot();
+        checkedIds.clear();
+        runCompare();
+        config.report?.(
+          t(
+            `已合并 ${plan.updates.length} 行修改、${plan.inserts.length} 行新增、${plan.deletes.length} 行删除（支持撤销）。`,
+            `Merged ${plan.updates.length} updates, ${plan.inserts.length} inserts, ${plan.deletes.length} deletes (undoable).`,
+          ),
+        );
+      } catch (err) {
+        showError(err.message);
+      }
+    };
+
+    trigger.onclick = () => {
+      try {
+        leftSnap = config.snapshot();
+      } catch (err) {
+        config.report?.(err.message);
+        return;
+      }
+      rightTable = null;
+      rightSheets = [];
+      diffResult = null;
+      selectedKeys = [];
+      checkedIds.clear();
+      filterKind = 'diff';
+      q('tdiff-search').value = '';
+      q('tdiff-title').textContent = t('主键对齐表格对比与合并', 'Key-Aligned Table Diff & Merge');
+      q('tdiff-left-name').textContent = `${t('当前表：', 'Current: ')}${leftSnap.name} (${leftSnap.rows.length})`;
+      q('tdiff-right-name').textContent = '';
+      q('tdiff-sheet').hidden = true;
+      q('tdiff-keys').hidden = true;
+      q('tdiff-controls').hidden = true;
+      q('tdiff-warn').hidden = true;
+      showError('');
+
+      const peers = leftSnap.peerTables || [];
+      const peerSel = q('tdiff-peer');
+      if (peers.length) {
+        peerSel.hidden = false;
+        peerSel.innerHTML =
+          `<option value="">${t('或选择同文件其他表…', 'Or pick peer table…')}</option>` +
+          peers.map((p, i) => `<option value="${i}">${esc(p.label)}</option>`).join('');
+        peerSel.onchange = () => {
+          const idx = peerSel.value;
+          if (idx === '') return;
+          try {
+            rightTable = peers[Number(idx)].load();
+            q('tdiff-sheet').hidden = true;
+            q('tdiff-right-name').textContent = rightTable.name;
+            selectedKeys = [];
+            runCompare();
+          } catch (err) {
+            showError(err.message);
+          }
+        };
+      } else {
+        peerSel.hidden = true;
+      }
+
+      renderDiffTable();
+      dialog.showModal();
+    };
+
+    return {
+      button: trigger,
+      dialog,
+      loadRightFile,
+    };
+  }
+
+  g.ExplorerTableDiffUI = {
+    attach,
+    parseExternalFile,
+  };
+})(typeof globalThis !== 'undefined' ? globalThis : window);
+</script>
+    <script>/* Unified XJY Editor Pro authorization layer (Online Pro API Key + Offline Ed25519 License).
+ * Zero user file data is ever transmitted during authorization checks. */
+(function (root) {
+  'use strict';
+
+  const STORAGE_KEY = 'xjy-pro-auth-v1';
+  const DEFAULT_ENDPOINT = 'https://api.xjyeditor.com';
+  const LICENSE_PREFIX = 'XJYPRO1';
+  // Embedded Ed25519 SPKI public key (overrideable via globalThis.XJY_LICENSE_PUBKEY for custom/test deployments).
+  const DEFAULT_PUBKEY_SPKI = 'MCowBQYDK2VwAyEAwQhnChVn9Pv9CTfoFqo12cvLL6pZp6FXji5S/PHaU9g=';
+  let publicKeySpkiBase64 = root.XJY_LICENSE_PUBKEY || DEFAULT_PUBKEY_SPKI;
+
+  const getLoc = () => {
+    const l = (root.XJYI18n?.locale || document.documentElement?.lang || '').toLowerCase();
+    if (l.startsWith('en')) return 'en';
+    if (l.startsWith('ja')) return 'ja';
+    if (l.includes('tw') || l.includes('hk') || l.includes('hant')) return 'zh-TW';
+    return 'zh-CN';
+  };
+  const UI_STRINGS = {
+    'zh-TW': {
+      '👑 XJY Editor Pro 授权': '👑 XJY Editor Pro 授權',
+      'Pro 权益包含：本地多文件批量脱敏/还原打包 ZIP、AES-GCM 加密映射表 (.mapping.enc) 及 Data Cleaner Pro 全量规则。验证身份时绝不上传任何业务文件内容。':
+        'Pro 權益包含：本機多檔案批次去識別化/還原打包 ZIP、AES-GCM 加密對應表 (.mapping.enc) 與 Data Cleaner Pro 全量規則。驗證身分時絕不上傳任何業務檔案內容。',
+      '方式 1：在线 Pro API Key（联网验权）': '方式 1：線上 Pro API Key（連網驗權）',
+      '验证并激活 API Key': '驗證並啟用 API Key',
+      '方式 2：内网离线授权码（Ed25519 断网验签）': '方式 2：內網離線授權碼（Ed25519 斷網驗簽）',
+      '离线验签并激活': '離線驗簽並啟用',
+      '获取 Pro Key / 套餐定价 ↗': '取得 Pro Key / 方案定價 ↗',
+      '退出 Pro': '登出 Pro',
+      关闭: '關閉',
+      '正在验证 API Key…': '正在驗證 API Key…',
+      '正在离线验签…': '正在離線驗簽…',
+      '已切回免费版。': '已切回免費版。',
+      '当前状态：免费版（单文件脱敏、还原与编辑全部免费）': '目前狀態：免費版（單檔案去識別化、還原與編輯全部免費）',
+      离线授权: '離線授權',
+      在线: '線上',
+      '在线 Key': '線上 Key',
+    },
+    ja: {
+      '👑 XJY Editor Pro 授权': '👑 XJY Editor Pro ライセンス',
+      'Pro 权益包含：本地多文件批量脱敏/还原打包 ZIP、AES-GCM 加密映射表 (.mapping.enc) 及 Data Cleaner Pro 全量规则。验证身份时绝不上传任何业务文件内容。':
+        'Pro 特典：ローカル複数ファイル一括マスキング/復元 ZIP、AES-GCM 暗号化マッピング (.mapping.enc)、Data Cleaner Pro 全ルール。認証時にファイル内容は一切アップロードされません。',
+      '方式 1：在线 Pro API Key（联网验权）': '方法 1：オンライン Pro API キー',
+      '验证并激活 API Key': 'API キーを検証して有効化',
+      '方式 2：内网离线授权码（Ed25519 断网验签）': '方法 2：オフライン署名ライセンス (Ed25519)',
+      '离线验签并激活': 'オフライン検証して有効化',
+      '获取 Pro Key / 套餐定价 ↗': 'Pro キー取得・料金プラン ↗',
+      '退出 Pro': 'Pro を解除',
+      关闭: '閉じる',
+      '正在验证 API Key…': 'API キーを検証中…',
+      '正在离线验签…': 'オフライン署名を検証中…',
+      '已切回免费版。': '無料版に戻しました。',
+      '当前状态：免费版（单文件脱敏、还原与编辑全部免费）': '現在のプラン：無料版（単一ファイルのマスキング・復元・編集は永久無料）',
+      离线授权: 'オフラインライセンス',
+      '在线 Key': 'オンラインキー',
+    },
+  };
+  const t = (zh, en) => {
+    const loc = getLoc();
+    if (loc === 'en') return en;
+    return UI_STRINGS[loc]?.[zh] ?? zh;
+  };
+  const esc = (s) =>
+    String(s ?? '').replace(
+      /[&<>"']/g,
+      (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c],
+    );
+
+  function loadState() {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY);
+      if (!raw) return null;
+      const s = JSON.parse(raw);
+      if (!s || typeof s !== 'object') return null;
+      if (s.expiresAt && Date.now() > Date.parse(s.expiresAt)) return null;
+      return s;
+    } catch {
+      return null;
+    }
+  }
+
+  function saveState(state) {
+    try {
+      if (!state) localStorage.removeItem(STORAGE_KEY);
+      else localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+    } catch {}
+    dispatchChange();
+  }
+
+  function dispatchChange() {
+    if (typeof document !== 'undefined') {
+      document.dispatchEvent(new CustomEvent('xjy-pro-change', { detail: getState() }));
+    }
+  }
+
+  function getState() {
+    const s = loadState();
+    return s || { tier: 'free', mode: 'none' };
+  }
+
+  function isPro() {
+    const s = getState();
+    return s.tier === 'pro' || s.tier === 'enterprise';
+  }
+
+  function base64ToBytes(b64) {
+    const norm = String(b64).replace(/-/g, '+').replace(/_/g, '/');
+    const pad = norm.length % 4 ? '='.repeat(4 - (norm.length % 4)) : '';
+    const bin = atob(norm + pad);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+
+  async function verifyOfflineLicense(licenseStr, customPubKeySpki = '') {
+    const raw = String(licenseStr || '').trim();
+    const parts = raw.split('.');
+    if (parts.length !== 3 || parts[0] !== LICENSE_PREFIX) {
+      throw new Error(t('无效的离线授权码格式（应以 XJYPRO1. 开头）。', 'Invalid offline license format.'));
+    }
+    const pubB64 = customPubKeySpki || root.XJY_LICENSE_PUBKEY || publicKeySpkiBase64;
+    if (!pubB64) {
+      throw new Error(
+        t(
+          '当前版本未配置离线验签公钥，请联系管理员获取内置公钥或使用在线 API Key。',
+          'Offline verification public key is not configured.',
+        ),
+      );
+    }
+    if (!root.crypto?.subtle) {
+      throw new Error(t('当前浏览器环境不支持 Web Crypto 离线验签。', 'Web Crypto is unavailable.'));
+    }
+    const [, payloadB64, sigB64] = parts;
+    const spki = base64ToBytes(pubB64);
+    const key = await root.crypto.subtle.importKey('spki', spki, { name: 'Ed25519' }, false, ['verify']);
+    const data = new TextEncoder().encode(payloadB64);
+    const sig = base64ToBytes(sigB64);
+    const ok = await root.crypto.subtle.verify({ name: 'Ed25519' }, key, sig, data);
+    if (!ok) {
+      throw new Error(t('离线授权码签名校验失败，请确认授权码完整无误。', 'Offline license signature verification failed.'));
+    }
+    const payload = JSON.parse(new TextDecoder().decode(base64ToBytes(payloadB64)));
+    if (payload.expiresAt && Date.now() > Date.parse(payload.expiresAt)) {
+      throw new Error(t('此离线授权码已过期。', 'This offline license has expired.'));
+    }
+    const state = {
+      tier: payload.tier || 'pro',
+      mode: 'offline_license',
+      holder: payload.holder || 'Offline Pro',
+      seats: payload.seats || 1,
+      expiresAt: payload.expiresAt || null,
+      licenseId: payload.id || '',
+      verifiedAt: new Date().toISOString(),
+    };
+    saveState(state);
+    return state;
+  }
+
+  async function verifyOnlineKey(apiKey, endpoint = DEFAULT_ENDPOINT) {
+    const key = String(apiKey || '').trim();
+    const base = String(endpoint || DEFAULT_ENDPOINT).trim().replace(/\/$/, '');
+    if (!key) throw new Error(t('请输入 Pro API Key。', 'Please enter a Pro API Key.'));
+    const resp = await fetch(`${base}/api/v1/me`, {
+      headers: { Authorization: 'Bearer ' + key },
+    });
+    const body = await resp.json().catch(() => ({}));
+    if (!resp.ok || !body.ok) {
+      throw new Error(body.error || `HTTP ${resp.status}`);
+    }
+    if (body.key?.tier !== 'pro' && body.key?.tier !== 'enterprise') {
+      throw new Error(t('当前 API Key 为免费档位，尚未解锁 Pro 权益。', 'This API Key is on the Free tier.'));
+    }
+    const state = {
+      tier: body.key.tier,
+      mode: 'online_key',
+      apiEndpoint: base,
+      apiKey: key,
+      holder: body.key.name || 'Pro User',
+      creditRowsRemaining: body.key.creditRowsRemaining ?? null,
+      verifiedAt: new Date().toISOString(),
+    };
+    saveState(state);
+    return state;
+  }
+
+  function disconnect() {
+    saveState(null);
+  }
+
+  function ensureModalStyles() {
+    if (typeof document === 'undefined' || document.getElementById('xjy-pro-auth-style')) return;
+    const style = document.createElement('style');
+    style.id = 'xjy-pro-auth-style';
+    style.textContent = `
+      #xjyproauthdialog {
+        width: min(560px, 92vw); padding: 0; border: 1px solid #d5dbe8; border-radius: 12px;
+        background: #fff; color: #1e2433; box-shadow: 0 24px 60px rgba(15, 23, 42, 0.24);
+      }
+      #xjyproauthdialog::backdrop { background: rgba(15, 23, 42, 0.42); }
+      .proauth-head { display: flex; align-items: center; justify-content: space-between; padding: 14px 18px; border-bottom: 1px solid #e6eaf2; background: #f8fafd; }
+      .proauth-head h2 { margin: 0; font-size: 16px; }
+      .proauth-head button { border: 0; background: transparent; font-size: 20px; cursor: pointer; color: #64748b; }
+      .proauth-body { padding: 16px 18px; display: flex; flex-direction: column; gap: 12px; font-size: 13px; }
+      .proauth-status { padding: 8px 12px; border-radius: 8px; background: #f1f5f9; font-size: 12px; }
+      .proauth-status.pro { background: #ecfdf5; color: #065f46; border: 1px solid #a7f3d0; }
+      .proauth-field { display: flex; flex-direction: column; gap: 5px; }
+      .proauth-field input, .proauth-field textarea {
+        padding: 7px 10px; border: 1px solid #cbd5e1; border-radius: 6px; font: inherit;
+        font-family: ui-monospace, Consolas, monospace; font-size: 12px;
+      }
+      .proauth-msg { font-size: 12px; padding: 6px 10px; border-radius: 6px; }
+      .proauth-msg.err { background: #fef2f2; color: #991b1b; }
+      .proauth-msg.ok { background: #ecfdf5; color: #065f46; }
+      .proauth-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; justify-content: space-between; padding: 12px 18px; border-top: 1px solid #e6eaf2; background: #f8fafd; }
+      .proauth-btn { border: 1px solid #cbd5e1; background: #fff; color: #1e293b; border-radius: 6px; padding: 6px 12px; font-size: 13px; cursor: pointer; text-decoration: none; }
+      .proauth-btn.primary { background: #2563eb; border-color: #2563eb; color: #fff; }
+    `;
+    document.head.append(style);
+  }
+
+  function openModal() {
+    if (typeof document === 'undefined') return;
+    ensureModalStyles();
+    let dialog = document.getElementById('xjyproauthdialog');
+    if (!dialog) {
+      dialog = document.createElement('dialog');
+      dialog.id = 'xjyproauthdialog';
+      const pricingPaths = {
+        en: 'https://xjyeditor.com/en/pricing/',
+        ja: 'https://xjyeditor.com/ja/pricing/',
+        'zh-TW': 'https://xjyeditor.com/zh-tw/pricing/',
+        'zh-CN': 'https://xjyeditor.com/zh/pricing/',
+      };
+      const pricingHref = pricingPaths[getLoc()] || pricingPaths['zh-CN'];
+      dialog.innerHTML = `
+        <div class="proauth-head dialoghead">
+          <h2>${t('👑 XJY Editor Pro 授权', '👑 XJY Editor Pro License')}</h2>
+          <button type="button" id="proauth-close" aria-label="关闭">×</button>
+        </div>
+        <div class="proauth-body">
+          <div id="proauth-status" class="proauth-status"></div>
+          <p style="margin:0;color:#475569;font-size:12px">${t('Pro 权益包含：本地多文件批量脱敏/还原打包 ZIP、AES-GCM 加密映射表 (.mapping.enc) 及 Data Cleaner Pro 全量规则。验证身份时绝不上传任何业务文件内容。', 'Pro unlocks local multi-file batch masking/restoration with ZIP export, AES-GCM encrypted mapping (.mapping.enc), and Data Cleaner Pro rules. Zero file data is ever uploaded.')}</p>
+          <div class="proauth-field">
+            <label><strong>${t('方式 1：在线 Pro API Key（联网验权）', 'Option 1: Online Pro API Key')}</strong></label>
+            <input id="proauth-key" type="password" placeholder="xjy_live_..." />
+            <input id="proauth-endpoint" type="text" value="${DEFAULT_ENDPOINT}" placeholder="https://api.xjyeditor.com" />
+            <div><button type="button" class="proauth-btn primary" id="proauth-verify-key">${t('验证并激活 API Key', 'Verify & Activate Key')}</button></div>
+          </div>
+          <hr style="border:0;border-top:1px solid #e6eaf2;margin:2px 0" />
+          <div class="proauth-field">
+            <label><strong>${t('方式 2：内网离线授权码（Ed25519 断网验签）', 'Option 2: Offline Signed License (Ed25519)')}</strong></label>
+            <textarea id="proauth-lic" rows="3" placeholder="XJYPRO1.eyJ..."></textarea>
+            <div><button type="button" class="proauth-btn" id="proauth-verify-lic">${t('离线验签并激活', 'Verify Offline License')}</button></div>
+          </div>
+          <div id="proauth-msg" class="proauth-msg" hidden></div>
+        </div>
+        <div class="proauth-actions">
+          <a class="proauth-btn" href="${pricingHref}" target="_blank" rel="noopener">${t('获取 Pro Key / 套餐定价 ↗', 'Get Pro Key / Pricing ↗')}</a>
+          <div style="display:flex;gap:8px">
+            <button type="button" class="proauth-btn" id="proauth-logout" hidden>${t('退出 Pro', 'Sign Out')}</button>
+            <button type="button" class="proauth-btn" id="proauth-done">${t('关闭', 'Close')}</button>
+          </div>
+        </div>
+      `;
+      document.body.append(dialog);
+      const q = (id) => dialog.querySelector('#' + id);
+      const showMsg = (txt, isErr) => {
+        q('proauth-msg').hidden = !txt;
+        q('proauth-msg').textContent = txt || '';
+        q('proauth-msg').className = 'proauth-msg ' + (isErr ? 'err' : 'ok');
+      };
+      q('proauth-close').onclick = q('proauth-done').onclick = () => dialog.close();
+      q('proauth-verify-key').onclick = async () => {
+        showMsg(t('正在验证 API Key…', 'Verifying API Key…'), false);
+        try {
+          const st = await verifyOnlineKey(q('proauth-key').value, q('proauth-endpoint').value);
+          showMsg(t(`激活成功！当前档位：${st.tier.toUpperCase()}（${st.holder}）`, `Activated: ${st.tier.toUpperCase()} (${st.holder})`), false);
+          refreshModal();
+        } catch (err) {
+          showMsg(err.message, true);
+        }
+      };
+      q('proauth-verify-lic').onclick = async () => {
+        showMsg(t('正在离线验签…', 'Verifying offline license…'), false);
+        try {
+          const st = await verifyOfflineLicense(q('proauth-lic').value);
+          showMsg(t(`离线激活成功！授权对象：${st.holder}（${st.tier.toUpperCase()}）`, `Offline license activated: ${st.holder}`), false);
+          refreshModal();
+        } catch (err) {
+          showMsg(err.message, true);
+        }
+      };
+      q('proauth-logout').onclick = () => {
+        disconnect();
+        showMsg(t('已切回免费版。', 'Switched back to Free tier.'), false);
+        refreshModal();
+      };
+    }
+
+    function refreshModal() {
+      const st = getState();
+      const el = dialog.querySelector('#proauth-status');
+      const logout = dialog.querySelector('#proauth-logout');
+      if (isPro()) {
+        el.className = 'proauth-status pro';
+        const via = st.mode === 'offline_license' ? t('离线授权', 'Offline License') : t('在线 Key', 'Online Key');
+        el.textContent = t(
+          `✅ 当前状态：${st.tier.toUpperCase()}（${via} · ${st.holder || 'Pro'}）`,
+          `✅ Active: ${st.tier.toUpperCase()} (${via} · ${st.holder || 'Pro'})`,
+        );
+        logout.hidden = false;
+      } else {
+        el.className = 'proauth-status';
+        el.textContent = t('当前状态：免费版（单文件脱敏、还原与编辑全部免费）', 'Current tier: Free (single-file masking, restore & editing are free)');
+        logout.hidden = true;
+      }
+    }
+
+    dialog.querySelector('#proauth-msg').hidden = true;
+    refreshModal();
+    dialog.showModal();
+  }
+
+  const api = {
+    getState,
+    isPro,
+    verifyOnlineKey,
+    verifyOfflineLicense,
+    disconnect,
+    openModal,
+    setPublicKey(spkiB64) {
+      publicKeySpkiBase64 = String(spkiB64 || '').trim();
+    },
+  };
+
+  root.ExplorerProAuth = api;
+  if (typeof module !== 'undefined' && module.exports) {
+    module.exports = api;
+  }
+})(typeof globalThis !== 'undefined' ? globalThis : window);
+</script>
+    <script>/* Deterministic local privacy masking & mapping-based restoration engine (partial mask, consistent pseudonym, salted SHA-256). */
+(function (root) {
+  'use strict';
+
+  // Pure-JS synchronous SHA-256 (works on file://, http://, https://, and Node.js)
+  const SHA256_K = new Uint32Array([
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+  ]);
+  const te = new TextEncoder();
+
+  function sha256Hex(text) {
+    const data = te.encode(String(text));
+    const bitLen = data.length * 8;
+    const padLen = ((data.length + 9 + 63) >> 6) << 6;
+    const buf = new Uint8Array(padLen);
+    buf.set(data);
+    buf[data.length] = 0x80;
+    const dv = new DataView(buf.buffer);
+    dv.setUint32(padLen - 8, Math.floor(bitLen / 0x100000000), false);
+    dv.setUint32(padLen - 4, bitLen >>> 0, false);
+
+    let h0 = 0x6a09e667,
+      h1 = 0xbb67ae85,
+      h2 = 0x3c6ef372,
+      h3 = 0xa54ff53a,
+      h4 = 0x510e527f,
+      h5 = 0x9b05688c,
+      h6 = 0x1f83d9ab,
+      h7 = 0x5be0cd19;
+    const w = new Uint32Array(64);
+    const rotr = (x, n) => (x >>> n) | (x << (32 - n));
+
+    for (let off = 0; off < padLen; off += 64) {
+      for (let i = 0; i < 16; i++) w[i] = dv.getUint32(off + i * 4, false);
+      for (let i = 16; i < 64; i++) {
+        const s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >>> 3);
+        const s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >>> 10);
+        w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+      }
+      let a = h0,
+        b = h1,
+        c = h2,
+        d = h3,
+        e = h4,
+        f = h5,
+        g = h6,
+        h = h7;
+      for (let i = 0; i < 64; i++) {
+        const S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+        const ch = (e & f) ^ (~e & g);
+        const t1 = (h + S1 + ch + SHA256_K[i] + w[i]) >>> 0;
+        const S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+        const maj = (a & b) ^ (a & c) ^ (b & c);
+        const t2 = (S0 + maj) >>> 0;
+        h = g;
+        g = f;
+        f = e;
+        e = (d + t1) >>> 0;
+        d = c;
+        c = b;
+        b = a;
+        a = (t1 + t2) >>> 0;
+      }
+      h0 = (h0 + a) >>> 0;
+      h1 = (h1 + b) >>> 0;
+      h2 = (h2 + c) >>> 0;
+      h3 = (h3 + d) >>> 0;
+      h4 = (h4 + e) >>> 0;
+      h5 = (h5 + f) >>> 0;
+      h6 = (h6 + g) >>> 0;
+      h7 = (h7 + h) >>> 0;
+    }
+    return [h0, h1, h2, h3, h4, h5, h6, h7].map((v) => v.toString(16).padStart(8, '0')).join('');
+  }
+
+  function generateSalt(byteLen = 16) {
+    const arr = new Uint8Array(byteLen);
+    if (root.crypto?.getRandomValues) {
+      root.crypto.getRandomValues(arr);
+    } else {
+      for (let i = 0; i < byteLen; i++) arr[i] = Math.floor(Math.random() * 256);
+    }
+    return Array.from(arr, (b) => b.toString(16).padStart(2, '0')).join('');
+  }
+
+  const RULES = [
+    {
+      id: 'jwt_token',
+      labelZh: '密钥 / Token / JWT',
+      labelEn: 'API Keys / Tokens / JWT',
+      defaultOn: true,
+      pattern:
+        /\b(?:eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}|(?:sk|pk|rk|ghp|gho|glpat|AKIA)[-_A-Za-z0-9]{16,})\b/g,
+      mask(val) {
+        return val.slice(0, 4) + '***' + val.slice(-4);
+      },
+      pseudonym(_val, idx) {
+        return `TOKEN_${String(idx).padStart(4, '0')}`;
+      },
+      saltedHash(val, salt) {
+        return 'TK_' + sha256Hex(`jwt_token:${salt}:${val}`).slice(0, 12);
+      },
+    },
+    {
+      id: 'email',
+      labelZh: '邮箱地址',
+      labelEn: 'Email Addresses',
+      defaultOn: true,
+      pattern: /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g,
+      mask(val) {
+        const [user, domain] = val.split('@');
+        const head = user.length <= 2 ? user[0] + '*' : user.slice(0, 2) + '***';
+        return `${head}@${domain}`;
+      },
+      pseudonym(_val, idx) {
+        return `user_${String(idx).padStart(4, '0')}@masked.local`;
+      },
+      saltedHash(val, salt) {
+        return `em_${sha256Hex(`email:${salt}:${val}`).slice(0, 12)}@masked.local`;
+      },
+    },
+    {
+      id: 'cn_id',
+      labelZh: '中国身份证号',
+      labelEn: 'CN National ID',
+      defaultOn: true,
+      pattern:
+        /(?<![0-9])[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx](?![0-9])/g,
+      mask(val) {
+        return val.slice(0, 6) + '********' + val.slice(-4);
+      },
+      pseudonym(_val, idx) {
+        return `ID_${String(idx).padStart(6, '0')}`;
+      },
+      saltedHash(val, salt) {
+        return 'ID_' + sha256Hex(`cn_id:${salt}:${val}`).slice(0, 12);
+      },
+    },
+    {
+      id: 'cn_phone',
+      labelZh: '中国手机号',
+      labelEn: 'CN Mobile Phone',
+      defaultOn: true,
+      pattern: /(?<![0-9])1[3-9]\d{9}(?![0-9])/g,
+      mask(val) {
+        return val.slice(0, 3) + '****' + val.slice(-4);
+      },
+      pseudonym(_val, idx) {
+        return `139${String(idx).padStart(8, '0')}`;
+      },
+      saltedHash(val, salt) {
+        return 'PH_' + sha256Hex(`cn_phone:${salt}:${val}`).slice(0, 12);
+      },
+    },
+    {
+      id: 'private_ip',
+      labelZh: '内网 IPv4 地址',
+      labelEn: 'Private IPv4',
+      defaultOn: true,
+      pattern:
+        /\b(?:10\.(?:\d{1,3}\.){2}\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b/g,
+      mask(val) {
+        const parts = val.split('.');
+        return `${parts[0]}.${parts[1]}.*.*`;
+      },
+      pseudonym(_val, idx) {
+        const a = Math.floor(idx / 250) % 250;
+        const b = (idx % 250) + 1;
+        return `10.255.${a}.${b}`;
+      },
+      saltedHash(val, salt) {
+        return 'IP_' + sha256Hex(`private_ip:${salt}:${val}`).slice(0, 12);
+      },
+    },
+    {
+      id: 'bank_card',
+      labelZh: '银行卡号 (16–19位)',
+      labelEn: 'Bank Card (16–19 digits)',
+      defaultOn: false,
+      pattern: /(?<![0-9])(?:62|4\d|5[1-5])\d{14,17}(?![0-9])/g,
+      mask(val) {
+        return val.slice(0, 4) + ' **** **** ' + val.slice(-4);
+      },
+      pseudonym(_val, idx) {
+        return `CARD_${String(idx).padStart(6, '0')}`;
+      },
+      saltedHash(val, salt) {
+        return 'BC_' + sha256Hex(`bank_card:${salt}:${val}`).slice(0, 12);
+      },
+    },
+  ];
+
+  const SECRET_FIELD_RE =
+    /(?:^|[_\-\s.])(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|auth|credential|密码|口令|密钥|令牌)(?:$|[_\-\s.])/i;
+
+  function createSession(options = {}) {
+    const mode =
+      options.mode === 'pseudonym'
+        ? 'pseudonym'
+        : options.mode === 'salted_hash'
+          ? 'salted_hash'
+          : 'mask';
+    const salt =
+      mode === 'salted_hash'
+        ? String(options.salt || '').trim() || generateSalt(16)
+        : '';
+    const enabled = new Set(
+      Array.isArray(options.rules)
+        ? options.rules
+        : RULES.filter((r) => r.defaultOn).map((r) => r.id),
+    );
+    const maskSecretFields = options.maskSecretFields !== false;
+    const extraFields = new Set(
+      (options.extraFields || [])
+        .map((s) => String(s || '').trim().toLowerCase())
+        .filter(Boolean),
+    );
+
+    const maps = Object.create(null); // ruleId -> Map(orig -> masked)
+    const counters = Object.create(null);
+    const counts = Object.create(null);
+    const samples = [];
+    let totalReplacements = 0;
+
+    function mapValue(ruleId, original, generator) {
+      if (!maps[ruleId]) {
+        maps[ruleId] = new Map();
+        counters[ruleId] = 0;
+      }
+      const m = maps[ruleId];
+      if (!m.has(original)) {
+        counters[ruleId] += 1;
+        m.set(original, generator(original, counters[ruleId]));
+      }
+      counts[ruleId] = (counts[ruleId] || 0) + 1;
+      totalReplacements += 1;
+      return m.get(original);
+    }
+
+    function recordSample(fieldName, before, after) {
+      if (samples.length >= 25 || before === after) return;
+      samples.push({ field: fieldName || '', before, after });
+    }
+
+    function isForcedField(fieldName) {
+      if (!fieldName) return false;
+      const lower = String(fieldName).trim().toLowerCase();
+      if (extraFields.has(lower)) return 'custom_field';
+      if (maskSecretFields && SECRET_FIELD_RE.test(lower)) return 'secret_field';
+      return null;
+    }
+
+    function maskString(value, fieldName = '') {
+      if (value === null || value === undefined) return value;
+      const str = String(value);
+      if (!str) return str;
+
+      const forcedKind = isForcedField(fieldName);
+      if (forcedKind) {
+        const masked = mapValue(forcedKind, str, (orig, idx) => {
+          if (mode === 'salted_hash') {
+            const prefix = forcedKind === 'secret_field' ? 'SK' : 'FD';
+            return `${prefix}_${sha256Hex(`${forcedKind}:${salt}:${orig}`).slice(0, 12)}`;
+          }
+          if (mode === 'pseudonym') {
+            const prefix = forcedKind === 'secret_field' ? 'SECRET' : 'FIELD';
+            return `${prefix}_${String(idx).padStart(4, '0')}`;
+          }
+          if (orig.length <= 2) return '**';
+          if (orig.length <= 6) return orig[0] + '***' + orig[orig.length - 1];
+          return orig.slice(0, 2) + '****' + orig.slice(-2);
+        });
+        recordSample(fieldName, str, masked);
+        return masked;
+      }
+
+      let out = str;
+      for (const rule of RULES) {
+        if (!enabled.has(rule.id)) continue;
+        rule.pattern.lastIndex = 0;
+        if (!rule.pattern.test(out)) continue;
+        rule.pattern.lastIndex = 0;
+        out = out.replace(rule.pattern, (match) =>
+          mapValue(rule.id, match, (orig, idx) =>
+            mode === 'salted_hash'
+              ? rule.saltedHash(orig, salt)
+              : mode === 'pseudonym'
+                ? rule.pseudonym(orig, idx)
+                : rule.mask(orig, idx),
+          ),
+        );
+      }
+      if (out !== str) recordSample(fieldName, str, out);
+      return out;
+    }
+
+    function maskTable(headers, rows) {
+      const outRows = rows.map((row) =>
+        row.map((cell, ci) => maskString(cell, headers[ci] || '')),
+      );
+      return { headers: [...headers], rows: outRows };
+    }
+
+    function maskJsonValue(val, fieldName = '') {
+      if (typeof val === 'string') return maskString(val, fieldName);
+      if (Array.isArray(val)) return val.map((item) => maskJsonValue(item, fieldName));
+      if (val && typeof val === 'object') {
+        const next = {};
+        for (const [k, v] of Object.entries(val)) {
+          next[k] = maskJsonValue(v, k);
+        }
+        return next;
+      }
+      return val;
+    }
+
+    function maskTreeNode(node, parentField = '') {
+      if (!node || typeof node !== 'object') return node;
+      const copy = {
+        ...node,
+        attrs: Array.isArray(node.attrs)
+          ? node.attrs.map((a) => ({ ...a, value: maskString(a.value, a.name) }))
+          : node.attrs,
+        children: Array.isArray(node.children)
+          ? node.children.map((ch) => maskTreeNode(ch, node.name || parentField))
+          : node.children,
+      };
+      if (
+        (copy.type === 'string' || copy.type === 'text' || copy.type === 'cdata') &&
+        typeof copy.value === 'string'
+      ) {
+        const keyHint = copy.name && copy.name !== '#text' ? copy.name : parentField;
+        copy.value = maskString(copy.value, keyHint);
+      }
+      return copy;
+    }
+
+    function exportMapping() {
+      const result = {
+        generatedAt: new Date().toISOString(),
+        mode,
+        reversible: mode !== 'mask',
+        totalReplacements,
+        categories: {},
+      };
+      for (const [cat, map] of Object.entries(maps)) {
+        result.categories[cat] = Object.fromEntries(map.entries());
+      }
+      return JSON.stringify(result, null, 2);
+    }
+
+    function stats() {
+      return {
+        mode,
+        salt,
+        reversible: mode !== 'mask',
+        totalReplacements,
+        counts: { ...counts },
+        samples: samples.slice(),
+      };
+    }
+
+    return {
+      maskString,
+      maskTable,
+      maskJsonValue,
+      maskTreeNode,
+      exportMapping,
+      stats,
+    };
+  }
+
+  function escapeRegExp(s) {
+    return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  }
+
+  /**
+   * Create a reverse restoration session from a `.mapping.json` object or JSON text.
+   * Detects ambiguous many-to-one collisions (e.g. from partial mask mode) and skips them safely.
+   */
+  function createRestoreSession(mappingInput) {
+    const parsed = typeof mappingInput === 'string' ? JSON.parse(mappingInput) : mappingInput;
+    if (!parsed || typeof parsed !== 'object' || !parsed.categories || typeof parsed.categories !== 'object') {
+      throw new Error('无效的脱敏映射表文件（缺少 categories 字段）');
+    }
+
+    const reverseMap = new Map(); // masked -> original
+    const ambiguous = new Map(); // masked -> Set(originals)
+
+    for (const catMap of Object.values(parsed.categories)) {
+      if (!catMap || typeof catMap !== 'object') continue;
+      for (const [original, masked] of Object.entries(catMap)) {
+        if (!masked || typeof masked !== 'string') continue;
+        if (ambiguous.has(masked)) {
+          ambiguous.get(masked).add(original);
+          continue;
+        }
+        if (reverseMap.has(masked) && reverseMap.get(masked) !== original) {
+          ambiguous.set(masked, new Set([reverseMap.get(masked), original]));
+          reverseMap.delete(masked);
+        } else {
+          reverseMap.set(masked, original);
+        }
+      }
+    }
+
+    const collisions = [...ambiguous.entries()].map(([masked, originals]) => ({
+      masked,
+      originals: [...originals],
+    }));
+
+    // Longest keys first so e.g. FIELD_00010 matches before FIELD_0001, single-pass prevents double replace.
+    const sortedKeys = [...reverseMap.keys()].sort((a, b) => b.length - a.length);
+    const regex = sortedKeys.length
+      ? new RegExp(sortedKeys.map(escapeRegExp).join('|'), 'g')
+      : null;
+
+    let totalRestored = 0;
+    const samples = [];
+
+    function restoreString(value, fieldName = '') {
+      if (value === null || value === undefined || !regex) return value;
+      const str = String(value);
+      if (!str) return str;
+      let changed = false;
+      const out = str.replace(regex, (match) => {
+        const orig = reverseMap.get(match);
+        if (orig !== undefined) {
+          totalRestored += 1;
+          changed = true;
+          return orig;
+        }
+        return match;
+      });
+      if (changed && samples.length < 25) {
+        samples.push({ field: fieldName || '', before: str, after: out });
+      }
+      return out;
+    }
+
+    function restoreTable(headers, rows) {
+      const outRows = rows.map((row) =>
+        row.map((cell, ci) => restoreString(cell, headers[ci] || '')),
+      );
+      return { headers: [...headers], rows: outRows };
+    }
+
+    function restoreTreeNode(node, parentField = '') {
+      if (!node || typeof node !== 'object') return node;
+      const copy = {
+        ...node,
+        attrs: Array.isArray(node.attrs)
+          ? node.attrs.map((a) => ({ ...a, value: restoreString(a.value, a.name) }))
+          : node.attrs,
+        children: Array.isArray(node.children)
+          ? node.children.map((ch) => restoreTreeNode(ch, node.name || parentField))
+          : node.children,
+      };
+      if (
+        (copy.type === 'string' || copy.type === 'text' || copy.type === 'cdata') &&
+        typeof copy.value === 'string'
+      ) {
+        const keyHint = copy.name && copy.name !== '#text' ? copy.name : parentField;
+        copy.value = restoreString(copy.value, keyHint);
+      }
+      return copy;
+    }
+
+    function stats() {
+      return {
+        sourceMode: parsed.mode || 'unknown',
+        uniqueKeys: reverseMap.size,
+        collisions,
+        totalRestored,
+        samples: samples.slice(),
+      };
+    }
+
+    return {
+      restoreString,
+      restoreTable,
+      restoreTreeNode,
+      stats,
+    };
+  }
+
+  function toB64(bytes) {
+    let bin = '';
+    for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+    return btoa(bin);
+  }
+
+  function fromB64(str) {
+    const bin = atob(str);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+
+  async function deriveAesKey(passphrase, saltBytes, iterations = 100000) {
+    const subtle = root.crypto?.subtle;
+    if (!subtle) throw new Error('当前环境不支持 Web Crypto AES-GCM 加密');
+    const baseKey = await subtle.importKey(
+      'raw',
+      te.encode(String(passphrase)),
+      'PBKDF2',
+      false,
+      ['deriveKey'],
+    );
+    return subtle.deriveKey(
+      { name: 'PBKDF2', salt: saltBytes, iterations, hash: 'SHA-256' },
+      baseKey,
+      { name: 'AES-GCM', length: 256 },
+      false,
+      ['encrypt', 'decrypt'],
+    );
+  }
+
+  async function encryptMapping(mappingJsonOrObj, passphrase) {
+    const pwd = String(passphrase || '');
+    if (pwd.length < 4) throw new Error('加密口令至少需要 4 个字符');
+    const plainStr =
+      typeof mappingJsonOrObj === 'string' ? mappingJsonOrObj : JSON.stringify(mappingJsonOrObj);
+    const salt = new Uint8Array(16);
+    const iv = new Uint8Array(12);
+    root.crypto.getRandomValues(salt);
+    root.crypto.getRandomValues(iv);
+    const key = await deriveAesKey(pwd, salt, 100000);
+    const cipherBuf = await root.crypto.subtle.encrypt(
+      { name: 'AES-GCM', iv },
+      key,
+      te.encode(plainStr),
+    );
+    return JSON.stringify(
+      {
+        format: 'XJY_MAPPING_ENC_V1',
+        alg: 'PBKDF2-AES-256-GCM',
+        iter: 100000,
+        salt: toB64(salt),
+        iv: toB64(iv),
+        ciphertext: toB64(new Uint8Array(cipherBuf)),
+      },
+      null,
+      2,
+    );
+  }
+
+  async function decryptMapping(encJsonOrObj, passphrase) {
+    const env = typeof encJsonOrObj === 'string' ? JSON.parse(encJsonOrObj) : encJsonOrObj;
+    if (!env || env.format !== 'XJY_MAPPING_ENC_V1') {
+      throw new Error('不是有效的加密映射表 (.mapping.enc)');
+    }
+    const pwd = String(passphrase || '');
+    if (!pwd) throw new Error('请输入解密口令');
+    const salt = fromB64(env.salt);
+    const iv = fromB64(env.iv);
+    const ciphertext = fromB64(env.ciphertext);
+    const key = await deriveAesKey(pwd, salt, Number(env.iter) || 100000);
+    try {
+      const plainBuf = await root.crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, ciphertext);
+      return JSON.parse(new TextDecoder().decode(plainBuf));
+    } catch {
+      throw new Error('口令错误或加密映射表已损坏，无法解密');
+    }
+  }
+
+  function isEncryptedMapping(obj) {
+    return Boolean(obj && typeof obj === 'object' && obj.format === 'XJY_MAPPING_ENC_V1');
+  }
+
+  const api = {
+    RULES: RULES.map(({ id, labelZh, labelEn, defaultOn }) => ({ id, labelZh, labelEn, defaultOn })),
+    sha256Hex,
+    generateSalt,
+    createSession,
+    createRestoreSession,
+    encryptMapping,
+    decryptMapping,
+    isEncryptedMapping,
+  };
+
+  root.ExplorerPrivacyMask = api;
+  if (typeof module !== 'undefined' && module.exports) {
+    module.exports = api;
+  }
+})(typeof globalThis !== 'undefined' ? globalThis : window);
+</script>
+    <script>/* Local one-click privacy masking (partial / pseudonym / salted SHA-256), mapping restoration,
+ * AES-GCM encrypted mapping (.mapping.enc), and Pro multi-file batch ZIP processing (100% local). */
+(function (g) {
+  'use strict';
+
+  const esc = (s) =>
+    String(s ?? '').replace(
+      /[&<>"']/g,
+      (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c],
+    );
+
+  const getLoc = () => {
+    const l = (g.XJYI18n?.locale || document.documentElement?.lang || '').toLowerCase();
+    if (l.startsWith('en')) return 'en';
+    if (l.startsWith('ja')) return 'ja';
+    if (l.includes('tw') || l.includes('hk') || l.includes('hant')) return 'zh-TW';
+    return 'zh-CN';
+  };
+  const isEn = () => getLoc() === 'en';
+  const UI_STRINGS = {
+    'zh-TW': {
+      '🛡 脱敏 / 还原…': '🛡 去識別化 / 還原…',
+      '本地隐私脱敏、映射还原与批处理': '本機隱私去識別化、對應表還原與批次處理',
+      脱敏导出: '去識別化匯出',
+      映射表还原: '對應表還原',
+      '👑 多文件批处理 (Pro)': '👑 多檔案批次處理 (Pro)',
+      '脱敏模式：': '去識別化模式：',
+      '局部掩码（138****1234）': '局部遮罩（138****1234）',
+      '一致性假名（保格式 · 可还原）': '一致性假名（保格式 · 可還原）',
+      '加盐 SHA-256（跨文件一致 · 抗撞库）': '加鹽 SHA-256（跨檔案一致 · 抗撞庫）',
+      '内网密钥盐 (Salt)：': '內網金鑰鹽 (Salt)：',
+      '🎲 随机生成': '🎲 隨機產生',
+      '自动脱敏敏感字段名（password / token / secret / 密码 / 密钥）': '自動遮罩敏感欄位名（password / token / secret / 密碼 / 金鑰）',
+      '额外强制脱敏字段/列名（逗号分隔）：': '額外強制去識別化欄位/欄名（逗號分隔）：',
+      '👑 加密映射表口令（可选 · Pro）：': '👑 加密對應表口令（選填 · Pro）：',
+      '选择映射表 (.mapping.json / .enc)…': '選擇對應表 (.mapping.json / .enc)…',
+      '或将映射表拖放到此处': '或將對應表拖放到此處',
+      '解密口令：': '解密口令：',
+      本地解密: '本機解密',
+      '激活 Pro / 输入授权码': '啟用 Pro / 輸入授權碼',
+      '选择多个文件…': '選擇多個檔案…',
+      '选择整个文件夹…': '選擇整個資料夾…',
+      '同时导出脱敏映射表 (.mapping.json / .enc)': '同時匯出對應表 (.mapping.json / .enc)',
+      取消: '取消',
+      导出脱敏文件: '匯出去識別化檔案',
+      导出还原文件: '匯出還原檔案',
+      '👑 执行本地批处理并打包 ZIP': '👑 執行本機批次處理並打包 ZIP',
+      'Free · 激活 Pro': 'Free · 啟用 Pro',
+    },
+    ja: {
+      '🛡 脱敏 / 还原…': '🛡 マスキング / 復元…',
+      '本地隐私脱敏、映射还原与批处理': 'ローカルプライバシーマスキング・復元・一括処理',
+      脱敏导出: 'マスキング出力',
+      映射表还原: 'マッピング復元',
+      '👑 多文件批处理 (Pro)': '👑 一括処理 ZIP (Pro)',
+      '脱敏模式：': 'モード：',
+      '局部掩码（138****1234）': '部分マスク（138****1234）',
+      '一致性假名（保格式 · 可还原）': '一貫性仮名（形式維持・復元可）',
+      '加盐 SHA-256（跨文件一致 · 抗撞库）': 'ソルト付き SHA-256（複数ファイル一致）',
+      '内网密钥盐 (Salt)：': 'シークレットソルト：',
+      '🎲 随机生成': '🎲 ランダム生成',
+      '自动脱敏敏感字段名（password / token / secret / 密码 / 密钥）': '機密フィールド名を自動マスク（password / token / secret 等）',
+      '额外强制脱敏字段/列名（逗号分隔）：': '追加マスク対象フィールド（カンマ区切り）：',
+      '👑 加密映射表口令（可选 · Pro）：': '👑 マッピング暗号化パスフレーズ (Pro)：',
+      '选择映射表 (.mapping.json / .enc)…': 'マッピングファイルを選択 (.json / .enc)…',
+      '或将映射表拖放到此处': 'またはここにドラッグ＆ドロップ',
+      '解密口令：': '復号パスフレーズ：',
+      本地解密: 'ローカル復号',
+      '激活 Pro / 输入授权码': 'Pro を有効化',
+      '选择多个文件…': '複数ファイルを選択…',
+      '选择整个文件夹…': 'フォルダを選択…',
+      '同时导出脱敏映射表 (.mapping.json / .enc)': 'マッピング表も同時に出力 (.mapping.json / .enc)',
+      取消: 'キャンセル',
+      导出脱敏文件: 'マスク済みファイルを出力',
+      导出还原文件: '復元ファイルを出力',
+      '👑 执行本地批处理并打包 ZIP': '👑 ローカル一括処理して ZIP 出力',
+      'Free · 激活 Pro': 'Free · Pro を有効化',
+    },
+  };
+  const t = (zh, en) => {
+    const loc = getLoc();
+    if (loc === 'en') return en;
+    return UI_STRINGS[loc]?.[zh] ?? zh;
+  };
+
+  // Zero-dependency STORE-mode ZIP builder fallback (when fflate is not loaded on a page)
+  const CRC_TABLE = (() => {
+    const tbl = new Uint32Array(256);
+    for (let i = 0; i < 256; i++) {
+      let c = i;
+      for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+      tbl[i] = c >>> 0;
+    }
+    return tbl;
+  })();
+
+  function crc32(bytes) {
+    let c = 0xffffffff;
+    for (let i = 0; i < bytes.length; i++) c = CRC_TABLE[(c ^ bytes[i]) & 0xff] ^ (c >>> 8);
+    return (c ^ 0xffffffff) >>> 0;
+  }
+
+  function buildZip(fileMap) {
+    if (g.ExcelVendor?.fflate?.zipSync) {
+      return g.ExcelVendor.fflate.zipSync(fileMap);
+    }
+    const te = new TextEncoder();
+    const localParts = [];
+    const centralParts = [];
+    let offset = 0;
+    const entries = Object.entries(fileMap);
+
+    for (const [name, raw] of entries) {
+      const data = raw instanceof Uint8Array ? raw : te.encode(String(raw));
+      const nameBytes = te.encode(name);
+      const crc = crc32(data);
+
+      const lh = new Uint8Array(30 + nameBytes.length);
+      const ldv = new DataView(lh.buffer);
+      ldv.setUint32(0, 0x04034b50, true);
+      ldv.setUint16(4, 20, true);
+      ldv.setUint16(6, 0x0800, true); // UTF-8
+      ldv.setUint16(8, 0, true); // STORE
+      ldv.setUint32(14, crc, true);
+      ldv.setUint32(18, data.length, true);
+      ldv.setUint32(22, data.length, true);
+      ldv.setUint16(26, nameBytes.length, true);
+      lh.set(nameBytes, 30);
+      localParts.push(lh, data);
+
+      const ch = new Uint8Array(46 + nameBytes.length);
+      const cdv = new DataView(ch.buffer);
+      cdv.setUint32(0, 0x02014b50, true);
+      cdv.setUint16(4, 20, true);
+      cdv.setUint16(6, 20, true);
+      cdv.setUint16(8, 0x0800, true);
+      cdv.setUint16(10, 0, true);
+      cdv.setUint32(16, crc, true);
+      cdv.setUint32(20, data.length, true);
+      cdv.setUint32(24, data.length, true);
+      cdv.setUint16(28, nameBytes.length, true);
+      cdv.setUint32(42, offset, true);
+      ch.set(nameBytes, 46);
+      centralParts.push(ch);
+
+      offset += lh.length + data.length;
+    }
+
+    const centralSize = centralParts.reduce((s, p) => s + p.length, 0);
+    const eocd = new Uint8Array(22);
+    const edv = new DataView(eocd.buffer);
+    edv.setUint32(0, 0x06054b50, true);
+    edv.setUint16(8, entries.length, true);
+    edv.setUint16(10, entries.length, true);
+    edv.setUint32(12, centralSize, true);
+    edv.setUint32(16, offset, true);
+
+    const total = offset + centralSize + 22;
+    const out = new Uint8Array(total);
+    let pos = 0;
+    for (const p of localParts) {
+      out.set(p, pos);
+      pos += p.length;
+    }
+    for (const p of centralParts) {
+      out.set(p, pos);
+      pos += p.length;
+    }
+    out.set(eocd, pos);
+    return out;
+  }
+
+  function ensureStyles() {
+    if (document.getElementById('xjy-privacy-mask-style')) return;
+    const style = document.createElement('style');
+    style.id = 'xjy-privacy-mask-style';
+    style.textContent = `
+      #privacymaskdialog {
+        width: min(880px, 94vw);
+        max-height: 88vh;
+        padding: 0;
+        border: 1px solid #d5dbe8;
+        border-radius: 12px;
+        background: #fff;
+        color: #1e2433;
+        box-shadow: 0 24px 60px rgba(15, 23, 42, 0.24);
+      }
+      #privacymaskdialog::backdrop { background: rgba(15, 23, 42, 0.42); }
+      .pmask-shell { display: flex; flex-direction: column; max-height: 88vh; }
+      .pmask-head {
+        display: flex; align-items: center; justify-content: space-between;
+        padding: 12px 18px; border-bottom: 1px solid #e6eaf2; background: #f8fafd; cursor: move;
+      }
+      .pmask-head h2 { margin: 0; font-size: 16px; font-weight: 600; }
+      .pmask-head-right { display: flex; align-items: center; gap: 8px; }
+      .pmask-head button.close-x { border: 0; background: transparent; font-size: 20px; cursor: pointer; color: #64748b; }
+      .pmask-pro-badge {
+        font-size: 11px; padding: 3px 9px; border-radius: 999px; border: 1px solid #cbd5e1;
+        background: #fff; color: #334155; cursor: pointer; font-weight: 600;
+      }
+      .pmask-pro-badge.is-pro { background: #fef3c7; border-color: #f59e0b; color: #92400e; }
+      .pmask-tabs {
+        display: flex; gap: 6px; padding: 10px 18px 0; border-bottom: 1px solid #e6eaf2; background: #f8fafd;
+      }
+      .pmask-tab {
+        border: 1px solid transparent; border-bottom: 0; background: transparent;
+        padding: 7px 14px; font-size: 13px; font-weight: 500; color: #64748b;
+        border-radius: 8px 8px 0 0; cursor: pointer;
+      }
+      .pmask-tab.active {
+        background: #fff; border-color: #e6eaf2; color: #1e293b; font-weight: 600; margin-bottom: -1px;
+      }
+      .pmask-body { padding: 14px 18px; overflow: auto; display: flex; flex-direction: column; gap: 12px; font-size: 13px; }
+      .pmask-note { margin: 0; color: #475569; font-size: 12px; background: #f1f5f9; padding: 8px 10px; border-radius: 6px; }
+      .pmask-warn { margin: 0; color: #92400e; font-size: 12px; background: #fffbeb; border: 1px solid #fde68a; padding: 8px 10px; border-radius: 6px; }
+      .pmask-pro-wall {
+        display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
+        padding: 10px 12px; border-radius: 8px; background: #fffbeb; border: 1px solid #fcd34d; font-size: 12px; color: #78350f;
+      }
+      .pmask-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(195px, 1fr)); gap: 8px; }
+      .pmask-opt { display: flex; align-items: center; gap: 6px; padding: 6px 8px; border: 1px solid #e2e8f0; border-radius: 6px; cursor: pointer; font-size: 12px; }
+      .pmask-row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+      .pmask-row input[type="text"], .pmask-row input[type="password"] {
+        flex: 1; min-width: 180px; padding: 6px 8px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 12px; font-family: ui-monospace, Consolas, monospace;
+      }
+      .pmask-drop {
+        display: flex; flex-wrap: wrap; gap: 10px; align-items: center;
+        padding: 10px 12px; border: 1px dashed #cbd5e1; border-radius: 8px; background: #f8fafc;
+      }
+      .pmask-drop.dragover { border-color: #2563eb; background: #eff6ff; }
+      .pmask-stats { font-size: 12px; color: #1e40af; background: #eff6ff; border: 1px solid #bfdbfe; padding: 8px 10px; border-radius: 6px; }
+      .pmask-preview { border: 1px solid #e2e8f0; border-radius: 8px; max-height: 230px; overflow: auto; }
+      .pmask-preview table { width: 100%; border-collapse: collapse; font-size: 12px; }
+      .pmask-preview th, .pmask-preview td { border-bottom: 1px solid #edf2f7; padding: 6px 8px; text-align: left; word-break: break-all; }
+      .pmask-preview th { position: sticky; top: 0; background: #f8fafc; color: #475569; }
+      .pmask-preview del { background: #fee2e2; color: #991b1b; padding: 0 3px; border-radius: 3px; text-decoration: line-through; }
+      .pmask-preview ins { background: #dcfce7; color: #166534; padding: 0 3px; border-radius: 3px; text-decoration: none; }
+      .pmask-foot {
+        display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between;
+        padding: 12px 18px; border-top: 1px solid #e6eaf2; background: #f8fafd;
+      }
+      .pmask-btn {
+        border: 1px solid #cbd5e1; background: #fff; color: #1e293b; border-radius: 6px;
+        padding: 6px 12px; font-size: 13px; cursor: pointer;
+      }
+      .pmask-btn.primary { background: #2563eb; border-color: #2563eb; color: #fff; }
+      .pmask-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+    `;
+    document.head.append(style);
+  }
+
+  function downloadBytes(filename, data, mime = 'application/octet-stream') {
+    const blob = data instanceof Uint8Array ? new Blob([data], { type: mime }) : new Blob([data], { type: mime });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+  }
+
+  async function processOneBatchFile(file, session, mode) {
+    const relName = file.webkitRelativePath || file.name;
+    const isRestore = mode === 'restore';
+    const te = new TextEncoder();
+
+    if (/\.xlsx$/i.test(file.name) && g.ExcelVendor?.XLSX) {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const wb = g.ExcelVendor.XLSX.read(bytes, { type: 'array', raw: false });
+      const outWb = g.ExcelVendor.XLSX.utils.book_new();
+      for (const sName of wb.SheetNames) {
+        const aoa = g.ExcelVendor.XLSX.utils.sheet_to_json(wb.Sheets[sName], {
+          header: 1,
+          defval: '',
+          raw: false,
+        });
+        const headers = (aoa[0] || []).map((h) => String(h ?? ''));
+        const rows = aoa.slice(1).map((r) => headers.map((_, i) => String(r[i] ?? '')));
+        const next = isRestore
+          ? session.restoreTable(headers, rows)
+          : session.maskTable(headers, rows);
+        const ws = g.ExcelVendor.XLSX.utils.aoa_to_sheet([next.headers, ...next.rows]);
+        g.ExcelVendor.XLSX.utils.book_append_sheet(outWb, ws, sName);
+      }
+      const outBytes = new Uint8Array(g.ExcelVendor.XLSX.write(outWb, { type: 'array', bookType: 'xlsx' }));
+      return { relName, data: outBytes };
+    }
+
+    const text = await file.text();
+    if (/\.json$/i.test(file.name)) {
+      try {
+        const parsed = JSON.parse(text);
+        const walkRestore = (val, k = '') => {
+          if (typeof val === 'string') return session.restoreString(val, k);
+          if (Array.isArray(val)) return val.map((x) => walkRestore(x, k));
+          if (val && typeof val === 'object') {
+            const o = {};
+            for (const [kk, vv] of Object.entries(val)) o[kk] = walkRestore(vv, kk);
+            return o;
+          }
+          return val;
+        };
+        const outObj = isRestore ? walkRestore(parsed) : session.maskJsonValue(parsed);
+        return { relName, data: te.encode(JSON.stringify(outObj, null, 2)) };
+      } catch {
+        // Fallback to plain text masking/restoring below.
+      }
+    }
+
+    if (/\.(?:csv|tsv)$/i.test(file.name) && g.CsvCore) {
+      const delim = /\.tsv$/i.test(file.name) ? '\t' : g.CsvCore.detectDelimiter(text);
+      const recs = g.CsvCore.parse(text, delim);
+      if (recs.length) {
+        const headers = recs[0].values.map((h) => String(h ?? ''));
+        const rows = recs.slice(1).map((r) => headers.map((_, i) => String(r.values[i] ?? '')));
+        const next = isRestore
+          ? session.restoreTable(headers, rows)
+          : session.maskTable(headers, rows);
+        const lines = [
+          g.CsvCore.rowText(next.headers, delim),
+          ...next.rows.map((r) => g.CsvCore.rowText(r, delim)),
+        ];
+        return { relName, data: te.encode('\uFEFF' + lines.join('\r\n') + '\r\n') };
+      }
+    }
+
+    // Generic text / XML / YAML / TOML / INI / .env / JSONL
+    const outText = isRestore ? session.restoreString(text, file.name) : session.maskString(text, file.name);
+    return { relName, data: te.encode(outText) };
+  }
+
+  function attach(config) {
+    if (!config?.after || !g.ExplorerPrivacyMask) return null;
+    ensureStyles();
+
+    const trigger = document.createElement('button');
+    trigger.id = 'privacymaskbtn';
+    trigger.type = 'button';
+    trigger.textContent = t('🛡 脱敏 / 还原…', '🛡 Mask / Restore…');
+    trigger.title = t(
+      '在本地一键脱敏导出（局部掩码 / 一致性假名 / 加盐 SHA-256）、映射表还原或 Pro 批量处理（零上传）',
+      'Locally mask & export, restore via mapping table, or run Pro multi-file batch processing (zero upload)',
+    );
+    config.after.after(trigger);
+
+    let dialog = document.getElementById('privacymaskdialog');
+    if (!dialog) {
+      dialog = document.createElement('dialog');
+      dialog.id = 'privacymaskdialog';
+      dialog.innerHTML = `
+        <div class="pmask-shell">
+          <div class="pmask-head dialoghead">
+            <h2>${t('本地隐私脱敏、映射还原与批处理', 'Local Privacy Mask, Restore & Batch')}</h2>
+            <div class="pmask-head-right">
+              <button type="button" class="pmask-pro-badge" id="pmask-pro-btn">Free · 激活 Pro</button>
+              <button type="button" class="close-x" id="pmask-close" aria-label="关闭">×</button>
+            </div>
+          </div>
+          <div class="pmask-tabs" role="tablist">
+            <button type="button" class="pmask-tab active" id="pmask-tab-mask" data-tab="mask">${t('脱敏导出', 'Mask & Export')}</button>
+            <button type="button" class="pmask-tab" id="pmask-tab-restore" data-tab="restore">${t('映射表还原', 'Restore')}</button>
+            <button type="button" class="pmask-tab" id="pmask-tab-batch" data-tab="batch">${t('👑 多文件批处理 (Pro)', '👑 Batch ZIP (Pro)')}</button>
+          </div>
+
+          <div class="pmask-body" id="pmask-pane-mask">
+            <p class="pmask-note">${t('所有检测与替换完全在浏览器本地完成，不会修改当前打开的原文档，也不上传任何数据。', 'All detection and masking run 100% locally. Current document stays untouched.')}</p>
+            <div class="pmask-row">
+              <strong>${t('脱敏模式：', 'Mode:')}</strong>
+              <label><input type="radio" name="pmaskmode" value="mask" checked /> ${t('局部掩码（138****1234）', 'Partial mask')}</label>
+              <label><input type="radio" name="pmaskmode" value="pseudonym" /> ${t('一致性假名（保格式 · 可还原）', 'Pseudonym (reversible)')}</label>
+              <label><input type="radio" name="pmaskmode" value="salted_hash" /> ${t('加盐 SHA-256（跨文件一致 · 抗撞库）', 'Salted SHA-256')}</label>
+            </div>
+            <div class="pmask-row" id="pmask-salt-row" hidden>
+              <label for="pmask-salt"><strong>${t('内网密钥盐 (Salt)：', 'Secret Salt:')}</strong></label>
+              <input id="pmask-salt" type="text" placeholder="${t('同一把 Salt 可保证多文件脱敏结果完全一致', 'Same salt keeps hashes consistent across files')}" />
+              <button type="button" class="pmask-btn" id="pmask-salt-gen">${t('🎲 随机生成', '🎲 Random')}</button>
+            </div>
+            <div class="pmask-grid" id="pmask-rules"></div>
+            <div class="pmask-row">
+              <label><input type="checkbox" id="pmask-secret-fields" checked /> ${t('自动脱敏敏感字段名（password / token / secret / 密码 / 密钥）', 'Auto-mask secret field names')}</label>
+            </div>
+            <div class="pmask-row">
+              <label for="pmask-extra">${t('额外强制脱敏字段/列名（逗号分隔）：', 'Extra field/column names:')}</label>
+              <input id="pmask-extra" type="text" placeholder="${t('例如：姓名,address,user_name', 'e.g. name,address')}" />
+            </div>
+            <div class="pmask-row" id="pmask-enc-row" hidden>
+              <label for="pmask-enc-pwd"><strong>${t('👑 加密映射表口令（可选 · Pro）：', '👑 Encrypt mapping passphrase (Pro):')}</strong></label>
+              <input id="pmask-enc-pwd" type="password" placeholder="${t('留空导出明文 .mapping.json；填写≥4位口令导出 AES-GCM .mapping.enc', 'Optional: >=4 chars exports AES-GCM .mapping.enc')}" />
+            </div>
+            <div id="pmask-stats" class="pmask-stats"></div>
+            <div id="pmask-preview" class="pmask-preview"></div>
+          </div>
+
+          <div class="pmask-body" id="pmask-pane-restore" hidden>
+            <p class="pmask-note">${t('载入脱敏时导出的 .mapping.json 或加密 .mapping.enc 映射表，在本地单遍最长优先精准还原，不修改当前原文件。', 'Load .mapping.json or encrypted .mapping.enc to restore locally without modifying the open file.')}</p>
+            <div class="pmask-drop" id="pmask-restore-drop">
+              <button type="button" class="pmask-btn" id="pmask-pick-map">${t('选择映射表 (.mapping.json / .enc)…', 'Pick .mapping.json / .enc…')}</button>
+              <input type="file" id="pmask-map-file" accept=".json,.enc" hidden />
+              <span id="pmask-map-name" style="color:#64748b;font-size:12px">${t('或将映射表拖放到此处', 'or drop mapping file here')}</span>
+            </div>
+            <div class="pmask-row" id="pmask-dec-row" hidden>
+              <label for="pmask-dec-pwd"><strong>${t('解密口令：', 'Decrypt passphrase:')}</strong></label>
+              <input id="pmask-dec-pwd" type="password" placeholder="${t('输入导出 .mapping.enc 时设置的口令', 'Enter passphrase for .mapping.enc')}" />
+              <button type="button" class="pmask-btn primary" id="pmask-dec-btn">${t('本地解密', 'Decrypt')}</button>
+            </div>
+            <div id="pmask-restore-warn" class="pmask-warn" hidden></div>
+            <div id="pmask-restore-stats" class="pmask-stats" hidden></div>
+            <div id="pmask-restore-preview" class="pmask-preview">
+              <div style="padding:20px;text-align:center;color:#64748b;font-size:12px">${t('载入映射表后将在此预览还原对照结果', 'Load a mapping file to preview restorations')}</div>
+            </div>
+          </div>
+
+          <div class="pmask-body" id="pmask-pane-batch" hidden>
+            <p class="pmask-note">${t('100% 浏览器本地批量处理，0 字节文件上传：多文件共享同一脱敏会话/同一把 Salt，一键打包输出 ZIP 与全局统一映射表。', '100% local batch processing with zero upload: shared session/salt across files, packaged into a single ZIP + unified mapping.')}</p>
+            <div id="pmask-batch-prowall" class="pmask-pro-wall" hidden>
+              <span>${t('👑 多文件批量脱敏 / 还原与加密映射表属于 Pro 权益（单文件操作永久免费）。验证 Pro 身份绝不上传业务数据。', '👑 Multi-file batch ZIP & encrypted mapping require Pro (single-file is always free).')}</span>
+              <button type="button" class="pmask-btn primary" id="pmask-batch-unlock">${t('激活 Pro / 输入授权码', 'Activate Pro')}</button>
+            </div>
+            <div class="pmask-row">
+              <strong>${t('批处理方向：', 'Batch action:')}</strong>
+              <label><input type="radio" name="pmaskbatchdir" value="mask" checked /> ${t('批量脱敏 → 打包 ZIP（沿用「脱敏导出」页的规则与 Salt）', 'Batch Mask → ZIP (uses Mask tab rules & salt)')}</label>
+              <label><input type="radio" name="pmaskbatchdir" value="restore" /> ${t('批量还原 → 打包 ZIP（使用下方映射表）', 'Batch Restore → ZIP')}</label>
+            </div>
+            <div class="pmask-drop" id="pmask-batch-map-row" hidden>
+              <button type="button" class="pmask-btn" id="pmask-batch-pick-map">${t('选择全局映射表 (.mapping.json / .enc)…', 'Pick mapping file…')}</button>
+              <input type="file" id="pmask-batch-map-file" accept=".json,.enc" hidden />
+              <span id="pmask-batch-map-name" style="color:#64748b;font-size:12px">${t('未选择映射表', 'No mapping selected')}</span>
+              <input id="pmask-batch-dec-pwd" type="password" placeholder="${t('若为 .enc 请输入口令', 'Passphrase if .enc')}" style="max-width:180px" hidden />
+            </div>
+            <div class="pmask-drop" id="pmask-batch-drop">
+              <button type="button" class="pmask-btn" id="pmask-batch-pick-files">${t('选择多个文件…', 'Select Files…')}</button>
+              <button type="button" class="pmask-btn" id="pmask-batch-pick-dir">${t('选择整个文件夹…', 'Select Folder…')}</button>
+              <input type="file" id="pmask-batch-files" multiple hidden />
+              <input type="file" id="pmask-batch-dir" webkitdirectory multiple hidden />
+              <span id="pmask-batch-count" style="color:#64748b;font-size:12px">${t('支持 CSV / TSV / Excel / JSON / XML / YAML / TOML / INI / .env', 'Supports CSV/TSV/XLSX/JSON/XML/YAML/TOML/INI/.env')}</span>
+            </div>
+            <div id="pmask-batch-status" class="pmask-stats" hidden></div>
+            <div id="pmask-batch-list" class="pmask-preview">
+              <div style="padding:18px;text-align:center;color:#64748b;font-size:12px">${t('尚未选择待批处理的文件', 'No batch files selected yet')}</div>
+            </div>
+          </div>
+
+          <div class="pmask-foot">
+            <label id="pmask-map-check-wrap" style="font-size:12px"><input type="checkbox" id="pmask-with-map" /> ${t('同时导出脱敏映射表 (.mapping.json / .enc)', 'Also export mapping (.mapping.json / .enc)')}</label>
+            <span id="pmask-foot-hint" style="font-size:12px;color:#64748b" hidden>${t('所有处理均在本机内存完成，零上传', '100% local in-browser processing')}</span>
+            <div style="display:flex;gap:8px">
+              <button type="button" class="pmask-btn" id="pmask-cancel">${t('取消', 'Cancel')}</button>
+              <button type="button" class="pmask-btn primary" id="pmask-export">${t('导出脱敏文件', 'Export Masked File')}</button>
+              <button type="button" class="pmask-btn primary" id="pmask-restore-export" hidden disabled>${t('导出还原文件', 'Export Restored File')}</button>
+              <button type="button" class="pmask-btn primary" id="pmask-batch-run" hidden disabled>${t('👑 执行本地批处理并打包 ZIP', '👑 Run Local Batch & Download ZIP')}</button>
+            </div>
+          </div>
+        </div>
+      `;
+      document.body.append(dialog);
+    }
+
+    const q = (id) => dialog.querySelector('#' + id);
+    let currentRun = null;
+    let loadedMapping = null;
+    let pendingEncEnvelope = null;
+    let currentRestore = null;
+    let batchFiles = [];
+    let batchMappingRaw = null;
+
+    function refreshProUi() {
+      const pro = Boolean(g.ExplorerProAuth?.isPro());
+      const st = g.ExplorerProAuth?.getState?.();
+      const badge = q('pmask-pro-btn');
+      badge.classList.toggle('is-pro', pro);
+      badge.textContent = pro
+        ? t(`👑 Pro 已激活 (${st?.holder || 'Pro'})`, `👑 Pro Active`)
+        : t('Free · 激活 Pro', 'Free · Activate Pro');
+      q('pmask-batch-prowall').hidden = pro;
+    }
+
+    document.addEventListener('xjy-pro-change', refreshProUi);
+    q('pmask-pro-btn').onclick = () => g.ExplorerProAuth?.openModal();
+    q('pmask-batch-unlock').onclick = () => g.ExplorerProAuth?.openModal();
+
+    function switchTab(tab) {
+      q('pmask-tab-mask').classList.toggle('active', tab === 'mask');
+      q('pmask-tab-restore').classList.toggle('active', tab === 'restore');
+      q('pmask-tab-batch').classList.toggle('active', tab === 'batch');
+      q('pmask-pane-mask').hidden = tab !== 'mask';
+      q('pmask-pane-restore').hidden = tab !== 'restore';
+      q('pmask-pane-batch').hidden = tab !== 'batch';
+      q('pmask-map-check-wrap').hidden = tab !== 'mask';
+      q('pmask-foot-hint').hidden = tab === 'mask';
+      q('pmask-export').hidden = tab !== 'mask';
+      q('pmask-restore-export').hidden = tab !== 'restore';
+      q('pmask-batch-run').hidden = tab !== 'batch';
+      refreshProUi();
+      if (tab === 'restore' && loadedMapping) refreshRestorePreview();
+    }
+
+    function buildOptions() {
+      const mode = dialog.querySelector('input[name="pmaskmode"]:checked')?.value || 'mask';
+      const rules = [...q('pmask-rules').querySelectorAll('input:checked')].map((i) => i.value);
+      const extraFields = (q('pmask-extra').value || '')
+        .split(/[,，\s]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      return {
+        mode,
+        salt: q('pmask-salt').value.trim(),
+        rules,
+        maskSecretFields: q('pmask-secret-fields').checked,
+        extraFields,
+      };
+    }
+
+    function refreshPreview() {
+      const mode = dialog.querySelector('input[name="pmaskmode"]:checked')?.value || 'mask';
+      q('pmask-salt-row').hidden = mode !== 'salted_hash';
+      q('pmask-enc-row').hidden = !q('pmask-with-map').checked;
+      if (mode === 'salted_hash' && !q('pmask-salt').value.trim()) {
+        q('pmask-salt').value = g.ExplorerPrivacyMask.generateSalt(16);
+      }
+      try {
+        const opts = buildOptions();
+        currentRun = config.runMask(opts);
+        const st = currentRun.session.stats();
+        q('pmask-stats').textContent = st.totalReplacements
+          ? t(
+              `共检测到 ${st.totalReplacements} 处敏感内容，将导出为「${currentRun.filename}」${st.reversible ? '（支持配合映射表 100% 精准还原）' : '（局部掩码模式，不建议用于逆向还原）'}。`,
+              `Detected ${st.totalReplacements} sensitive values. Output: "${currentRun.filename}".`,
+            )
+          : t(
+              `当前规则下未检测到敏感内容（仍可导出「${currentRun.filename}」或添加自定义字段名）。`,
+              `No sensitive values matched current rules.`,
+            );
+        if (st.samples.length) {
+          q('pmask-preview').innerHTML = `<table>
+            <thead><tr><th>${t('字段/列', 'Field')}</th><th>${t('原值', 'Original')}</th><th>${t('脱敏后', 'Masked')}</th></tr></thead>
+            <tbody>${st.samples
+              .map(
+                (s) =>
+                  `<tr><td>${esc(s.field || '—')}</td><td><del>${esc(s.before)}</del></td><td><ins>${esc(s.after)}</ins></td></tr>`,
+              )
+              .join('')}</tbody>
+          </table>`;
+        } else {
+          q('pmask-preview').innerHTML = `<div style="padding:18px;text-align:center;color:#64748b;font-size:12px">${t('暂无替换样例', 'No replacements preview')}</div>`;
+        }
+        q('pmask-export').disabled = false;
+      } catch (err) {
+        currentRun = null;
+        q('pmask-stats').textContent = err.message;
+        q('pmask-export').disabled = true;
+      }
+    }
+
+    function refreshRestorePreview() {
+      if (!loadedMapping || !config.runRestore) {
+        currentRestore = null;
+        q('pmask-restore-export').disabled = true;
+        return;
+      }
+      try {
+        currentRestore = config.runRestore(loadedMapping);
+        const st = currentRestore.session.stats();
+        if (st.collisions.length) {
+          q('pmask-restore-warn').hidden = false;
+          q('pmask-restore-warn').textContent = t(
+            `检测到 ${st.collisions.length} 个多对一碰撞项，已自动跳过以防误还原。`,
+            `Skipped ${st.collisions.length} colliding masked values.`,
+          );
+        } else {
+          q('pmask-restore-warn').hidden = true;
+        }
+        q('pmask-restore-stats').hidden = false;
+        q('pmask-restore-stats').textContent = t(
+          `映射表含 ${st.uniqueKeys} 条无歧义条目 · 本次命中还原 ${st.totalRestored} 处 · 将导出为「${currentRestore.filename}」。`,
+          `${st.uniqueKeys} keys · ${st.totalRestored} restored · Output: "${currentRestore.filename}".`,
+        );
+        if (st.samples.length) {
+          q('pmask-restore-preview').innerHTML = `<table>
+            <thead><tr><th>${t('字段/列', 'Field')}</th><th>${t('脱敏值', 'Masked')}</th><th>${t('还原后真值', 'Restored Original')}</th></tr></thead>
+            <tbody>${st.samples
+              .map(
+                (s) =>
+                  `<tr><td>${esc(s.field || '—')}</td><td><del>${esc(s.before)}</del></td><td><ins>${esc(s.after)}</ins></td></tr>`,
+              )
+              .join('')}</tbody>
+          </table>`;
+        } else {
+          q('pmask-restore-preview').innerHTML = `<div style="padding:18px;text-align:center;color:#64748b;font-size:12px">${t('当前文档中未命中此映射表的脱敏条目', 'No masked values found')}</div>`;
+        }
+        q('pmask-restore-export').disabled = false;
+      } catch (err) {
+        currentRestore = null;
+        q('pmask-restore-warn').hidden = false;
+        q('pmask-restore-warn').textContent = err.message;
+        q('pmask-restore-stats').hidden = true;
+        q('pmask-restore-export').disabled = true;
+      }
+    }
+
+    async function loadMappingFile(file) {
+      try {
+        const parsed = JSON.parse(await file.text());
+        q('pmask-map-name').textContent = file.name;
+        if (g.ExplorerPrivacyMask.isEncryptedMapping(parsed)) {
+          pendingEncEnvelope = parsed;
+          loadedMapping = null;
+          q('pmask-dec-row').hidden = false;
+          q('pmask-dec-pwd').value = '';
+          q('pmask-restore-warn').hidden = false;
+          q('pmask-restore-warn').textContent = t(
+            '检测到 AES-GCM 加密映射表 (.mapping.enc)，请输入导出时设置的口令进行本地解密。',
+            'Encrypted mapping (.mapping.enc) detected. Enter passphrase to decrypt locally.',
+          );
+          q('pmask-restore-export').disabled = true;
+          return;
+        }
+        pendingEncEnvelope = null;
+        q('pmask-dec-row').hidden = true;
+        loadedMapping = parsed;
+        refreshRestorePreview();
+      } catch (err) {
+        loadedMapping = null;
+        q('pmask-restore-warn').hidden = false;
+        q('pmask-restore-warn').textContent = t('映射表解析失败：', 'Failed to parse mapping: ') + err.message;
+        q('pmask-restore-export').disabled = true;
+      }
+    }
+
+    q('pmask-dec-btn').onclick = async () => {
+      if (!pendingEncEnvelope) return;
+      try {
+        loadedMapping = await g.ExplorerPrivacyMask.decryptMapping(
+          pendingEncEnvelope,
+          q('pmask-dec-pwd').value,
+        );
+        q('pmask-dec-row').hidden = true;
+        refreshRestorePreview();
+      } catch (err) {
+        q('pmask-restore-warn').hidden = false;
+        q('pmask-restore-warn').textContent = err.message;
+      }
+    };
+
+    function renderBatchList() {
+      q('pmask-batch-count').textContent = batchFiles.length
+        ? t(`已选 ${batchFiles.length} 个文件（全在本地待处理）`, `${batchFiles.length} local files queued`)
+        : t('尚未选择文件', 'No files selected');
+      q('pmask-batch-run').disabled = batchFiles.length === 0;
+      if (!batchFiles.length) {
+        q('pmask-batch-list').innerHTML = `<div style="padding:18px;text-align:center;color:#64748b;font-size:12px">${t('尚未选择待批处理的文件', 'No batch files selected yet')}</div>`;
+        return;
+      }
+      q('pmask-batch-list').innerHTML = `<table>
+        <thead><tr><th>#</th><th>${t('文件路径', 'File')}</th><th>${t('大小', 'Size')}</th></tr></thead>
+        <tbody>${batchFiles
+          .slice(0, 100)
+          .map(
+            (f, i) =>
+              `<tr><td>${i + 1}</td><td>${esc(f.webkitRelativePath || f.name)}</td><td>${f.size.toLocaleString()} B</td></tr>`,
+          )
+          .join('')}</tbody>
+      </table>`;
+    }
+
+    q('pmask-rules').innerHTML = g.ExplorerPrivacyMask.RULES.map(
+      (r) =>
+        `<label class="pmask-opt"><input type="checkbox" value="${r.id}"${r.defaultOn ? ' checked' : ''}>${esc(isEn() ? r.labelEn : r.labelZh)}</label>`,
+    ).join('');
+
+    q('pmask-tab-mask').onclick = () => switchTab('mask');
+    q('pmask-tab-restore').onclick = () => switchTab('restore');
+    q('pmask-tab-batch').onclick = () => switchTab('batch');
+    for (const el of dialog.querySelectorAll('input[name="pmaskmode"]')) {
+      el.onchange = () => {
+        if (el.checked && el.value !== 'mask') q('pmask-with-map').checked = true;
+        refreshPreview();
+      };
+    }
+    q('pmask-with-map').onchange = refreshPreview;
+    for (const el of dialog.querySelectorAll('#pmask-rules input, #pmask-secret-fields')) {
+      el.onchange = refreshPreview;
+    }
+    q('pmask-salt').oninput = refreshPreview;
+    q('pmask-salt-gen').onclick = () => {
+      q('pmask-salt').value = g.ExplorerPrivacyMask.generateSalt(16);
+      refreshPreview();
+    };
+    q('pmask-extra').oninput = refreshPreview;
+
+    q('pmask-pick-map').onclick = () => q('pmask-map-file').click();
+    q('pmask-map-file').onchange = () => {
+      const f = q('pmask-map-file').files[0];
+      if (f) loadMappingFile(f);
+      q('pmask-map-file').value = '';
+    };
+    const rDrop = q('pmask-restore-drop');
+    rDrop.addEventListener('dragover', (e) => {
+      if (e.dataTransfer?.types?.includes('Files')) {
+        e.preventDefault();
+        rDrop.classList.add('dragover');
+      }
+    });
+    rDrop.addEventListener('dragleave', () => rDrop.classList.remove('dragover'));
+    rDrop.addEventListener('drop', (e) => {
+      rDrop.classList.remove('dragover');
+      if (e.dataTransfer?.files?.length) {
+        e.preventDefault();
+        e.stopPropagation();
+        loadMappingFile(e.dataTransfer.files[0]);
+      }
+    });
+
+    // Batch tab bindings
+    for (const el of dialog.querySelectorAll('input[name="pmaskbatchdir"]')) {
+      el.onchange = () => {
+        const dir = dialog.querySelector('input[name="pmaskbatchdir"]:checked')?.value || 'mask';
+        q('pmask-batch-map-row').hidden = dir !== 'restore';
+      };
+    }
+    q('pmask-batch-pick-map').onclick = () => q('pmask-batch-map-file').click();
+    q('pmask-batch-map-file').onchange = async () => {
+      const f = q('pmask-batch-map-file').files[0];
+      if (!f) return;
+      try {
+        batchMappingRaw = JSON.parse(await f.text());
+        q('pmask-batch-map-name').textContent = f.name;
+        q('pmask-batch-dec-pwd').hidden = !g.ExplorerPrivacyMask.isEncryptedMapping(batchMappingRaw);
+      } catch (err) {
+        q('pmask-batch-map-name').textContent = err.message;
+      }
+      q('pmask-batch-map-file').value = '';
+    };
+    q('pmask-batch-pick-files').onclick = () => q('pmask-batch-files').click();
+    q('pmask-batch-pick-dir').onclick = () => q('pmask-batch-dir').click();
+    const setBatchFiles = (list) => {
+      batchFiles = [...list].filter((f) => f && f.size >= 0);
+      renderBatchList();
+    };
+    q('pmask-batch-files').onchange = () => {
+      setBatchFiles(q('pmask-batch-files').files);
+      q('pmask-batch-files').value = '';
+    };
+    q('pmask-batch-dir').onchange = () => {
+      setBatchFiles(q('pmask-batch-dir').files);
+      q('pmask-batch-dir').value = '';
+    };
+    const bDrop = q('pmask-batch-drop');
+    bDrop.addEventListener('dragover', (e) => {
+      if (e.dataTransfer?.types?.includes('Files')) {
+        e.preventDefault();
+        bDrop.classList.add('dragover');
+      }
+    });
+    bDrop.addEventListener('dragleave', () => bDrop.classList.remove('dragover'));
+    bDrop.addEventListener('drop', (e) => {
+      bDrop.classList.remove('dragover');
+      if (e.dataTransfer?.files?.length) {
+        e.preventDefault();
+        e.stopPropagation();
+        setBatchFiles(e.dataTransfer.files);
+      }
+    });
+
+    q('pmask-close').onclick = q('pmask-cancel').onclick = () => dialog.close();
+    q('pmask-export').onclick = async () => {
+      if (!currentRun) return;
+      const encPwd = q('pmask-with-map').checked ? q('pmask-enc-pwd').value : '';
+      if (encPwd && !g.ExplorerProAuth?.isPro()) {
+        g.ExplorerProAuth?.openModal();
+        return;
+      }
+      downloadBytes(currentRun.filename, currentRun.data, currentRun.mime || 'application/octet-stream');
+      if (q('pmask-with-map').checked) {
+        const rawMap = currentRun.session.exportMapping();
+        if (encPwd) {
+          try {
+            const encText = await g.ExplorerPrivacyMask.encryptMapping(rawMap, encPwd);
+            const encName = currentRun.filename.replace(/(\.[^.]+)?$/, '.mapping.enc');
+            downloadBytes(encName, encText, 'application/json;charset=utf-8');
+          } catch (err) {
+            q('pmask-stats').textContent = err.message;
+            return;
+          }
+        } else {
+          const mapName = currentRun.filename.replace(/(\.[^.]+)?$/, '.mapping.json');
+          downloadBytes(mapName, rawMap, 'application/json;charset=utf-8');
+        }
+      }
+      dialog.close();
+      config.report?.(
+        t(
+          `已导出脱敏文件 ${currentRun.filename}（共脱敏 ${currentRun.session.stats().totalReplacements} 处，原文档未改动）。`,
+          `Exported masked file ${currentRun.filename} (${currentRun.session.stats().totalReplacements} replacements).`,
+        ),
+      );
+    };
+
+    q('pmask-restore-export').onclick = () => {
+      if (!currentRestore) return;
+      downloadBytes(
+        currentRestore.filename,
+        currentRestore.data,
+        currentRestore.mime || 'application/octet-stream',
+      );
+      dialog.close();
+      config.report?.(
+        t(
+          `已导出还原文件 ${currentRestore.filename}（共还原 ${currentRestore.session.stats().totalRestored} 处，原文档未改动）。`,
+          `Exported restored file ${currentRestore.filename}.`,
+        ),
+      );
+    };
+
+    q('pmask-batch-run').onclick = async () => {
+      if (!batchFiles.length) return;
+      if (!g.ExplorerProAuth?.isPro()) {
+        g.ExplorerProAuth?.openModal();
+        return;
+      }
+      const dir = dialog.querySelector('input[name="pmaskbatchdir"]:checked')?.value || 'mask';
+      const stEl = q('pmask-batch-status');
+      stEl.hidden = false;
+      stEl.textContent = t('正在本地批量处理文件…', 'Processing batch files locally…');
+      try {
+        let session;
+        if (dir === 'restore') {
+          if (!batchMappingRaw) throw new Error(t('请先选择映射表文件。', 'Please select a mapping file first.'));
+          const mapObj = g.ExplorerPrivacyMask.isEncryptedMapping(batchMappingRaw)
+            ? await g.ExplorerPrivacyMask.decryptMapping(batchMappingRaw, q('pmask-batch-dec-pwd').value)
+            : batchMappingRaw;
+          session = g.ExplorerPrivacyMask.createRestoreSession(mapObj);
+        } else {
+          session = g.ExplorerPrivacyMask.createSession(buildOptions());
+        }
+
+        const zipEntries = Object.create(null);
+        for (const f of batchFiles) {
+          const res = await processOneBatchFile(f, session, dir);
+          zipEntries[res.relName] = res.data;
+        }
+        const zipBytes = buildZip(zipEntries);
+        const zipName = dir === 'restore' ? 'xjy-restored-batch.zip' : 'xjy-masked-batch.zip';
+        downloadBytes(zipName, zipBytes, 'application/zip');
+
+        if (dir === 'mask') {
+          const rawMap = session.exportMapping();
+          const encPwd = q('pmask-enc-pwd').value;
+          const mapPayload = encPwd
+            ? await g.ExplorerPrivacyMask.encryptMapping(rawMap, encPwd)
+            : rawMap;
+          const mapFilename = encPwd ? 'xjy-batch.mapping.enc' : 'xjy-batch.mapping.json';
+          setTimeout(() => {
+            downloadBytes(mapFilename, mapPayload, 'application/json;charset=utf-8');
+          }, 250);
+        }
+
+        const totalHits =
+          dir === 'restore' ? session.stats().totalRestored : session.stats().totalReplacements;
+        stEl.textContent = t(
+          `✅ 已在本地完成 ${batchFiles.length} 个文件批处理（共处理 ${totalHits} 处），已打包下载 ${zipName}。`,
+          `✅ Processed ${batchFiles.length} files locally (${totalHits} changes), downloaded ${zipName}.`,
+        );
+        config.report?.(stEl.textContent);
+      } catch (err) {
+        stEl.textContent = err.message;
+      }
+    };
+
+    trigger.onclick = () => {
+      q('pmask-extra').value = '';
+      q('pmask-with-map').checked = false;
+      q('pmask-enc-pwd').value = '';
+      loadedMapping = null;
+      pendingEncEnvelope = null;
+      currentRestore = null;
+      batchFiles = [];
+      batchMappingRaw = null;
+      q('pmask-map-name').textContent = t('或将映射表拖放到此处', 'or drop mapping file here');
+      q('pmask-dec-row').hidden = true;
+      q('pmask-restore-warn').hidden = true;
+      q('pmask-restore-stats').hidden = true;
+      q('pmask-restore-export').disabled = true;
+      q('pmask-batch-status').hidden = true;
+      renderBatchList();
+      switchTab('mask');
+      refreshPreview();
+      dialog.showModal();
+    };
+
+    return { button: trigger, dialog, loadMappingFile, buildZip };
+  }
+
+  g.ExplorerPrivacyMaskUI = { attach, buildZip };
+})(typeof globalThis !== 'undefined' ? globalThis : window);
+</script>
     <script>/* FindChanged v1 transport. Content is sent only to the explicitly selected origin/window. */
 (function (global) {
   'use strict';
@@ -9491,6 +12389,571 @@ safe-buffer/index.js:
   window.XJYHelp = { url, wire };
 })();
 </script>
+    <script>/* Cross-editor file router: automatically hands off dropped/opened files to the matching editor. */
+(function (root) {
+  'use strict';
+
+  const DB_NAME = 'xjy-file-router';
+  const STORE_NAME = 'pending';
+  const STORAGE_KEY = 'xjy:routed-file';
+  const WINDOW_NAME_PREFIX = '__XJY_ROUTE_FILE__:';
+  const MAX_AGE_MS = 60 * 1000;
+  const MAX_SESSION_BYTES = 3 * 1024 * 1024;
+  const MAX_WINDOW_NAME_BYTES = 12 * 1024 * 1024;
+
+  const TARGETS = {
+    xjy: {
+      web: 'index.html',
+      offline: 'XJYEditor.html',
+      labelZh: 'XJY 编辑器',
+      labelEn: 'XJY Editor',
+    },
+    csv: {
+      web: 'csv.html',
+      offline: 'CSVEditor.html',
+      labelZh: 'CSV 编辑器',
+      labelEn: 'CSV Editor',
+    },
+    excel: {
+      web: 'excel.html',
+      offline: 'ExcelEditor.html',
+      labelZh: 'Excel 编辑器',
+      labelEn: 'Excel Editor',
+    },
+    sqlite: {
+      web: 'sqlite.html',
+      offline: 'SQLiteEditor.html',
+      labelZh: 'SQLite 编辑器',
+      labelEn: 'SQLite Editor',
+    },
+  };
+
+  const EXT_RULES = [
+    [
+      'xjy',
+      /(?:\.(?:xml|kml|mfcribbon-ms|ribbon-ms|json|jsonl|ndjson|ya?ml|toml|ini|cfg|conf|properties|env)$|(?:^|[\\/])\.env(?:\.[^\\/]+)?$)/i,
+    ],
+    ['csv', /\.(?:csv|tsv|parquet)$/i],
+    ['excel', /\.(?:xlsx|xls)$/i],
+    ['sqlite', /\.(?:sqlite|sqlite3|db|db3)$/i],
+  ];
+
+  function isEnglish() {
+    const loc = root.XJYI18n?.locale || document.documentElement?.lang || '';
+    return /^en\b/i.test(loc);
+  }
+
+  function targetLabel(target) {
+    const info = TARGETS[target];
+    if (!info) return target;
+    return isEnglish() ? info.labelEn : info.labelZh;
+  }
+
+  function targetUrl(target) {
+    const info = TARGETS[target];
+    if (!info) return null;
+    const file = location.protocol === 'file:' ? info.offline : info.web;
+    try {
+      return new URL(file, location.href).href;
+    } catch {
+      return file;
+    }
+  }
+
+  function hasSqliteMagic(bytes) {
+    if (!bytes || bytes.length < 16) return false;
+    const magic = 'SQLite format 3\0';
+    for (let i = 0; i < 16; i++) {
+      if (bytes[i] !== magic.charCodeAt(i)) return false;
+    }
+    return true;
+  }
+
+  function detectTargetByName(name) {
+    if (!name) return null;
+    for (const [target, re] of EXT_RULES) {
+      if (re.test(name)) return target;
+    }
+    return null;
+  }
+
+  async function detectTarget(file) {
+    if (!file) return null;
+    const byName = detectTargetByName(file.name);
+    if (byName) return byName;
+    try {
+      const head = new Uint8Array(await file.slice(0, 16).arrayBuffer());
+      if (hasSqliteMagic(head)) return 'sqlite';
+    } catch {
+      // Ignore read errors on head sniffing.
+    }
+    return null;
+  }
+
+  function bytesToBase64(bytes) {
+    const chunk = 0x8000;
+    let out = '';
+    for (let i = 0; i < bytes.length; i += chunk) {
+      out += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+    }
+    return btoa(out);
+  }
+
+  function base64ToBytes(str) {
+    const bin = atob(str);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return bytes;
+  }
+
+  function openDb() {
+    if (location.protocol === 'file:' || typeof indexedDB === 'undefined') {
+      return Promise.resolve(null);
+    }
+    return new Promise((resolve) => {
+      try {
+        const req = indexedDB.open(DB_NAME, 1);
+        req.onupgradeneeded = () => {
+          const db = req.result;
+          if (!db.objectStoreNames.contains(STORE_NAME)) db.createObjectStore(STORE_NAME);
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => resolve(null);
+      } catch {
+        resolve(null);
+      }
+    });
+  }
+
+  async function idbPut(payload) {
+    const db = await openDb();
+    if (!db) return false;
+    return new Promise((resolve) => {
+      try {
+        const tx = db.transaction(STORE_NAME, 'readwrite');
+        tx.objectStore(STORE_NAME).put(payload, 'active');
+        tx.oncomplete = () => {
+          db.close();
+          resolve(true);
+        };
+        tx.onerror = () => {
+          db.close();
+          resolve(false);
+        };
+      } catch {
+        try {
+          db.close();
+        } catch {}
+        resolve(false);
+      }
+    });
+  }
+
+  async function idbTake(expectedTarget) {
+    const db = await openDb();
+    if (!db) return null;
+    return new Promise((resolve) => {
+      try {
+        const tx = db.transaction(STORE_NAME, 'readwrite');
+        const store = tx.objectStore(STORE_NAME);
+        const getReq = store.get('active');
+        getReq.onsuccess = () => {
+          const val = getReq.result;
+          if (!val) {
+            db.close();
+            resolve(null);
+            return;
+          }
+          const expired = !val.ts || Date.now() - val.ts > MAX_AGE_MS;
+          if (expired || val.target === expectedTarget) {
+            store.delete('active');
+          }
+          tx.oncomplete = () => {
+            db.close();
+            resolve(!expired && val.target === expectedTarget ? val : null);
+          };
+        };
+        getReq.onerror = () => {
+          db.close();
+          resolve(null);
+        };
+      } catch {
+        try {
+          db.close();
+        } catch {}
+        resolve(null);
+      }
+    });
+  }
+
+  function clearFallbackStorage() {
+    try {
+      sessionStorage.removeItem(STORAGE_KEY);
+    } catch {}
+    try {
+      if (typeof window.name === 'string' && window.name.startsWith(WINDOW_NAME_PREFIX)) {
+        window.name = '';
+      }
+    } catch {}
+  }
+
+  async function storePayload(payload) {
+    clearFallbackStorage();
+    const idbOk = await idbPut(payload);
+    if (idbOk) return true;
+    const serialized = () =>
+      JSON.stringify({
+        target: payload.target,
+        name: payload.name,
+        type: payload.type,
+        base64: bytesToBase64(payload.bytes),
+        ts: payload.ts,
+      });
+    if (payload.bytes.length <= MAX_SESSION_BYTES) {
+      try {
+        sessionStorage.setItem(STORAGE_KEY, serialized());
+        return true;
+      } catch {
+        // Fall through to window.name.
+      }
+    }
+    if (payload.bytes.length <= MAX_WINDOW_NAME_BYTES) {
+      try {
+        window.name = WINDOW_NAME_PREFIX + serialized();
+        return true;
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  }
+
+  function takeFallbackPayload(expectedTarget) {
+    try {
+      const raw = sessionStorage.getItem(STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        const expired = !parsed?.ts || Date.now() - parsed.ts > MAX_AGE_MS;
+        if (expired || parsed.target === expectedTarget) {
+          sessionStorage.removeItem(STORAGE_KEY);
+        }
+        if (!expired && parsed.target === expectedTarget && parsed.base64 !== undefined) {
+          return {
+            target: parsed.target,
+            name: parsed.name,
+            type: parsed.type,
+            bytes: base64ToBytes(parsed.base64),
+            handle: null,
+            ts: parsed.ts,
+          };
+        }
+      }
+    } catch {
+      // Ignore storage errors.
+    }
+    try {
+      if (typeof window.name === 'string' && window.name.startsWith(WINDOW_NAME_PREFIX)) {
+        const parsed = JSON.parse(window.name.slice(WINDOW_NAME_PREFIX.length));
+        const expired = !parsed?.ts || Date.now() - parsed.ts > MAX_AGE_MS;
+        if (expired || parsed.target === expectedTarget) {
+          window.name = '';
+        }
+        if (!expired && parsed.target === expectedTarget && parsed.base64 !== undefined) {
+          return {
+            target: parsed.target,
+            name: parsed.name,
+            type: parsed.type,
+            bytes: base64ToBytes(parsed.base64),
+            handle: null,
+            ts: parsed.ts,
+          };
+        }
+      }
+    } catch {
+      // Ignore window.name parse errors.
+    }
+    return null;
+  }
+
+  async function maybeRoute(file, options = {}) {
+    const { current, isDirty, handle = null, skipTargets = [] } = options;
+    if (!file) return { routed: false };
+    const target = await detectTarget(file);
+    if (!target || target === current || skipTargets.includes(target)) {
+      return { routed: false };
+    }
+    const url = targetUrl(target);
+    if (!url) return { routed: false };
+
+    if (typeof isDirty === 'function' && isDirty()) {
+      const label = targetLabel(target);
+      const msg = isEnglish()
+        ? `You have unsaved changes. Switch to ${label} to open "${file.name}" and discard current changes?`
+        : `当前文档有未保存修改，切换到${label}打开「${file.name}」将放弃当前未保存内容。继续？`;
+      if (!root.confirm(msg)) {
+        return { routed: true, cancelled: true, target };
+      }
+    }
+
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    const saved = await storePayload({
+      target,
+      name: file.name,
+      type: file.type || 'application/octet-stream',
+      bytes,
+      handle: handle || null,
+      ts: Date.now(),
+    });
+    if (!saved) {
+      const label = targetLabel(target);
+      const msg = isEnglish()
+        ? `File "${file.name}" is too large to auto-transfer offline. Please open it directly in ${label}.`
+        : `文件「${file.name}」较大，离线模式下无法自动传递，请直接前往${label}打开。`;
+      if (typeof root.alert === 'function') root.alert(msg);
+      return { routed: true, cancelled: true, target };
+    }
+
+    root.__xjyRouting = true;
+    location.href = url;
+    return { routed: true, cancelled: false, target };
+  }
+
+  async function consume(current, onFile) {
+    let payload = await idbTake(current);
+    if (!payload) payload = takeFallbackPayload(current);
+    if (!payload || typeof onFile !== 'function') return false;
+    const bytes = payload.bytes instanceof Uint8Array ? payload.bytes : new Uint8Array(payload.bytes);
+    const file = new File([bytes], payload.name, {
+      type: payload.type || 'application/octet-stream',
+    });
+    await onFile(file, payload.handle || null);
+    return true;
+  }
+
+  root.ExplorerFileRouter = {
+    detectTarget,
+    detectTargetByName,
+    targetUrl,
+    maybeRoute,
+    consume,
+  };
+})(typeof globalThis !== 'undefined' ? globalThis : window);
+</script>
+    <script>/* Shared virtual scrolling controller for HTML <table> grids. */
+(function (root) {
+  'use strict';
+
+  function makeSpacer(position, colCount, height) {
+    const tr = document.createElement('tr');
+    tr.className = 'xjy-virtual-spacer';
+    tr.dataset.virtualSpacer = position;
+    tr.setAttribute('aria-hidden', 'true');
+    const td = document.createElement('td');
+    td.colSpan = Math.max(1, colCount);
+    td.style.height = height + 'px';
+    td.style.padding = '0';
+    td.style.border = '0';
+    td.style.background = 'transparent';
+    td.style.pointerEvents = 'none';
+    tr.append(td);
+    return tr;
+  }
+
+  function spacerHtml(position, colCount, height) {
+    return (
+      '<tr class="xjy-virtual-spacer" data-virtual-spacer="' +
+      position +
+      '" aria-hidden="true"><td colspan="' +
+      Math.max(1, colCount) +
+      '" style="height:' +
+      height +
+      'px;padding:0;border:0;background:transparent;pointer-events:none"></td></tr>'
+    );
+  }
+
+  function destroy(container) {
+    if (container && container.__xjyVirtualTable) {
+      container.__xjyVirtualTable.destroy();
+    }
+  }
+
+  function mount(options) {
+    const {
+      container,
+      tbody,
+      totalRows = 0,
+      colCount = 1,
+      threshold = 150,
+      estimatedRowHeight = 33,
+      overscan = 18,
+      renderRowHtml = null,
+      buildRow = null,
+      canRerender = null,
+      onRangeChange = null,
+      onAfterRender = null,
+    } = options;
+
+    destroy(container);
+
+    let rowHeight = estimatedRowHeight;
+    let measured = false;
+    let renderedStart = -1;
+    let renderedEnd = -1;
+    let rafId = 0;
+    let destroyed = false;
+    const isVirtual = totalRows > threshold;
+
+    function computeWindow() {
+      if (!isVirtual) {
+        return {
+          start: 0,
+          end: totalRows,
+          firstVisible: 0,
+          lastVisible: Math.max(0, totalRows - 1),
+          totalRows,
+          virtual: false,
+        };
+      }
+      const viewportHeight = Math.max(container.clientHeight || 0, 560);
+      const scrollTop = Math.max(0, container.scrollTop || 0);
+      const firstVisible = Math.min(
+        Math.max(0, totalRows - 1),
+        Math.floor(scrollTop / rowHeight),
+      );
+      const visibleCount = Math.max(1, Math.ceil(viewportHeight / rowHeight));
+      const lastVisible = Math.min(Math.max(0, totalRows - 1), firstVisible + visibleCount - 1);
+      const start = Math.max(0, firstVisible - overscan);
+      const end = Math.min(totalRows, lastVisible + 1 + overscan);
+      return { start, end, firstVisible, lastVisible, totalRows, virtual: true };
+    }
+
+    function measureHeight() {
+      if (measured || !tbody) return;
+      const firstRow = tbody.querySelector('tr:not(.xjy-virtual-spacer)');
+      if (!firstRow) return;
+      const rect = firstRow.getBoundingClientRect();
+      if (rect.height >= 18 && rect.height <= 120) {
+        rowHeight = Math.round(rect.height);
+        measured = true;
+      }
+    }
+
+    function render(force = false) {
+      if (destroyed || !tbody) return null;
+      const win = computeWindow();
+      if (!force && isVirtual) {
+        const buffer = Math.floor(overscan / 2);
+        const withinSafeBand =
+          renderedStart >= 0 &&
+          win.firstVisible >= renderedStart + (renderedStart > 0 ? buffer : 0) &&
+          win.lastVisible < renderedEnd - (renderedEnd < totalRows ? buffer : 0);
+        if (withinSafeBand) {
+          if (typeof onRangeChange === 'function') onRangeChange(win);
+          return win;
+        }
+        if (typeof canRerender === 'function' && !canRerender(win)) {
+          if (typeof onRangeChange === 'function') onRangeChange(win);
+          return win;
+        }
+      }
+      if (!force && win.start === renderedStart && win.end === renderedEnd) {
+        if (typeof onRangeChange === 'function') onRangeChange(win);
+        return win;
+      }
+
+      renderedStart = win.start;
+      renderedEnd = win.end;
+
+      const topHeight = isVirtual ? win.start * rowHeight : 0;
+      const bottomHeight = isVirtual ? Math.max(0, (totalRows - win.end) * rowHeight) : 0;
+
+      if (typeof renderRowHtml === 'function') {
+        let html = '';
+        if (topHeight > 0) html += spacerHtml('top', colCount, topHeight);
+        for (let i = win.start; i < win.end; i++) {
+          html += renderRowHtml(i);
+        }
+        if (bottomHeight > 0) html += spacerHtml('bottom', colCount, bottomHeight);
+        tbody.innerHTML = html;
+      } else if (typeof buildRow === 'function') {
+        const frag = document.createDocumentFragment();
+        if (topHeight > 0) frag.append(makeSpacer('top', colCount, topHeight));
+        for (let i = win.start; i < win.end; i++) {
+          frag.append(buildRow(i));
+        }
+        if (bottomHeight > 0) frag.append(makeSpacer('bottom', colCount, bottomHeight));
+        tbody.replaceChildren(frag);
+      }
+
+      measureHeight();
+      if (typeof onAfterRender === 'function') onAfterRender(tbody, win);
+      if (typeof onRangeChange === 'function') onRangeChange(win);
+      return win;
+    }
+
+    function onScroll() {
+      if (destroyed || !isVirtual) return;
+      if (rafId) return;
+      rafId = requestAnimationFrame(() => {
+        rafId = 0;
+        render(false);
+      });
+    }
+
+    function scrollToIndex(index, align = 'start') {
+      if (destroyed || totalRows <= 0) return;
+      const clamped = Math.max(0, Math.min(totalRows - 1, Math.floor(index)));
+      const viewportHeight = Math.max(container.clientHeight || 0, 560);
+      const targetTop = clamped * rowHeight;
+      if (align === 'center') {
+        container.scrollTop = Math.max(0, targetTop - Math.floor((viewportHeight - rowHeight) / 2));
+      } else if (align === 'nearest') {
+        const curTop = container.scrollTop;
+        const curBottom = curTop + viewportHeight - rowHeight;
+        if (targetTop < curTop) container.scrollTop = targetTop;
+        else if (targetTop > curBottom)
+          container.scrollTop = Math.max(0, targetTop - viewportHeight + rowHeight * 2);
+      } else {
+        container.scrollTop = targetTop;
+      }
+      render(true);
+    }
+
+    const controller = {
+      render,
+      scrollToIndex,
+      visibleRange: computeWindow,
+      get rowHeight() {
+        return rowHeight;
+      },
+      get isVirtual() {
+        return isVirtual;
+      },
+      destroy() {
+        if (destroyed) return;
+        destroyed = true;
+        if (rafId) cancelAnimationFrame(rafId);
+        container.removeEventListener('scroll', onScroll);
+        if (container.__xjyVirtualTable === controller) {
+          delete container.__xjyVirtualTable;
+        }
+      },
+    };
+
+    if (isVirtual) {
+      container.addEventListener('scroll', onScroll, { passive: true });
+    }
+    container.__xjyVirtualTable = controller;
+    render(true);
+    return controller;
+  }
+
+  root.ExplorerVirtualTable = {
+    mount,
+    destroy,
+  };
+})(typeof globalThis !== 'undefined' ? globalThis : window);
+</script>
     <script>/* XJY Editor — Shared BugTS Feedback Modal (compatible with feedback.findchanged.com/api/v1/feedback) */
 (function () {
   'use strict';
@@ -9897,7 +13360,14 @@ safe-buffer/index.js:
     syncCondition(conditionRows()[0]);
     sort = null;
   }
-  const readOptions = (extra = {}) => ({ conditions: conditions(), sort, offset, ...extra });
+  const SQLITE_WINDOW_LIMIT = 2000;
+  const readOptions = (extra = {}) => ({
+    conditions: conditions(),
+    sort,
+    offset,
+    limit: SQLITE_WINDOW_LIMIT,
+    ...extra,
+  });
   const cellEditor = ExplorerCellEditor.create({ onDraft: () => status() });
   // Save like FindChanged: write back to the opened file, or download the same name.
   const saver = ExplorerEditorSave.create({
@@ -10102,7 +13572,7 @@ safe-buffer/index.js:
     try {
       view = doc.read(table, readOptions());
       if (offset && !view.rows.length && view.matched) {
-        offset = Math.floor((view.matched - 1) / 100) * 100;
+        offset = Math.floor((view.matched - 1) / SQLITE_WINDOW_LIMIT) * SQLITE_WINDOW_LIMIT;
         return refresh();
       }
       for (const row of conditionRows()) {
@@ -10114,6 +13584,39 @@ safe-buffer/index.js:
       $('notice').hidden = !view.meta.reason;
       $('notice').textContent = view.meta.reason;
       revokeUrls(gridBlobUrls);
+      const syncSqlitePager = (win) => {
+        if (!view) return;
+        const absFirst = offset + (win ? win.firstVisible : 0);
+        const absLast = offset + (win ? win.lastVisible : Math.max(0, view.rows.length - 1));
+        const totalPages = Math.max(1, Math.ceil(view.matched / 100));
+        const curPage = Math.min(totalPages, Math.floor(absFirst / 100) + 1);
+        $('counts').textContent =
+          `显示 ${view.rows.length ? absFirst + 1 : 0}–${view.rows.length ? Math.min(view.matched, absLast + 1) : 0} / 筛选 ${view.matched} / 共 ${view.count} 条`;
+        if ($('pageinput')) {
+          $('pageinput').max = String(totalPages);
+          $('pageinput').value = String(curPage);
+        }
+        if ($('pagetotal')) $('pagetotal').textContent = `/ ${totalPages} 页`;
+        if ($('firstpage')) $('firstpage').disabled = curPage <= 1;
+        $('previous').disabled = curPage <= 1;
+        $('next').disabled = curPage >= totalPages;
+        if ($('lastpage')) $('lastpage').disabled = curPage >= totalPages;
+      };
+      const renderRowHtml = (i) => {
+        const r = view.rows[i];
+        return (
+          `<tr><td data-row="${i}" aria-label="选择第 ${offset + i + 1} 条记录">${offset + i + 1}</td>` +
+          r.values
+            .map(
+              (v, c) =>
+                `<td data-cell="${i}:${c}" data-type="${v.type}"${v.type === 'text' ? ` data-value-kind="${textValueKind(v.value)}"` : ''} title="${esc(v.type + ' · ' + display(v))}">${renderCellContent(v, gridBlobUrls)}</td>`,
+            )
+            .join('') +
+          '</tr>'
+        );
+      };
+      const scroll = [$('grid').scrollLeft, $('grid').scrollTop];
+      globalThis.ExplorerVirtualTable?.destroy($('grid'));
       $('grid').innerHTML =
         '<table><thead><tr><th data-all="1" title="选择本页全部记录">#</th>' +
         view.meta.columns
@@ -10124,34 +13627,28 @@ safe-buffer/index.js:
             return `<th data-col="${i}">${esc(c.name)}<small>${esc(c.declared)}${c.pk ? ' PK' : ''}${c.generated ? ' 生成列' : ''}</small><button type="button" class="sortbtn" data-sort="${i}" data-active="${active}" title="${label}" aria-label="${esc(c.name)} ${label}">${arrow}</button></th>`;
           })
           .join('') +
-        '</tr></thead><tbody>' +
-        view.rows
-          .map(
-            (r, i) =>
-              `<tr><td data-row="${i}" aria-label="选择第 ${offset + i + 1} 条记录">${offset + i + 1}</td>` +
-              r.values
-                .map(
-                  (v, c) =>
-                    `<td data-cell="${i}:${c}" data-type="${v.type}"${v.type === 'text' ? ` data-value-kind="${textValueKind(v.value)}"` : ''} title="${esc(v.type + ' · ' + display(v))}">${renderCellContent(v, gridBlobUrls)}</td>`,
-                )
-                .join('') +
-              '</tr>',
-          )
-          .join('') +
-        '</tbody></table>';
-      $('counts').textContent =
-        `显示 ${view.rows.length ? offset + 1 : 0}–${offset + view.rows.length} / 筛选 ${view.matched} / 共 ${view.count} 条 · 每页 100 条`;
-      const totalPages = Math.max(1, Math.ceil(view.matched / 100));
-      const curPage = Math.min(totalPages, Math.floor(offset / 100) + 1);
-      if ($('pageinput')) {
-        $('pageinput').max = String(totalPages);
-        $('pageinput').value = String(curPage);
+        '</tr></thead><tbody></tbody></table>';
+      $('grid').scrollLeft = scroll[0];
+      $('grid').scrollTop = scroll[1];
+      const tbody = $('grid').querySelector('tbody');
+      if (globalThis.ExplorerVirtualTable) {
+        ExplorerVirtualTable.mount({
+          container: $('grid'),
+          tbody,
+          totalRows: view.rows.length,
+          colCount: view.meta.columns.length + 1,
+          threshold: 150,
+          estimatedRowHeight: 33,
+          overscan: 18,
+          renderRowHtml,
+          canRerender: () => !cellEditor.dirty,
+          onAfterRender: () => paint(),
+          onRangeChange: (win) => syncSqlitePager(win),
+        });
+      } else {
+        tbody.innerHTML = view.rows.map((_, i) => renderRowHtml(i)).join('');
+        syncSqlitePager(null);
       }
-      if ($('pagetotal')) $('pagetotal').textContent = `/ ${totalPages} 页`;
-      if ($('firstpage')) $('firstpage').disabled = curPage <= 1;
-      $('previous').disabled = offset === 0;
-      $('next').disabled = offset + view.rows.length >= view.matched;
-      if ($('lastpage')) $('lastpage').disabled = curPage >= totalPages;
       $('schema').value = doc.schema();
       renderSchemaObjects();
       paint();
@@ -10209,6 +13706,15 @@ safe-buffer/index.js:
   }
   async function openFile(file, handle = null) {
     if (!file) return;
+    if (globalThis.ExplorerFileRouter) {
+      const routed = await ExplorerFileRouter.maybeRoute(file, {
+        current: 'sqlite',
+        handle,
+        skipTargets: ['csv'],
+        isDirty: () => !!(doc?.dirty || cellEditor.dirty),
+      });
+      if (routed.routed) return;
+    }
     const token = ++fileToken;
     const bytes = new Uint8Array(await file.arrayBuffer());
     await install(bytes, file.name, token, handle);
@@ -10252,7 +13758,7 @@ safe-buffer/index.js:
     }
   });
   window.addEventListener('beforeunload', (e) => {
-    if (doc?.dirty || cellEditor.dirty) {
+    if (!window.__xjyRouting && (doc?.dirty || cellEditor.dirty)) {
       e.preventDefault();
       e.returnValue = '';
     }
@@ -10309,13 +13815,33 @@ safe-buffer/index.js:
     offset = 0;
     refresh();
   };
+  function currentSqlitePage() {
+    if (!view) return 1;
+    const vt = $('grid').__xjyVirtualTable;
+    const absFirst = offset + (vt ? vt.visibleRange().firstVisible : 0);
+    return Math.floor(absFirst / 100) + 1;
+  }
   function gotoPage(p) {
     if (!view) return;
     const totalPages = Math.max(1, Math.ceil(view.matched / 100));
     const clamped = Math.max(1, Math.min(totalPages, Math.floor(Number(p) || 1)));
-    offset = (clamped - 1) * 100;
+    const targetRow = (clamped - 1) * 100;
     clearSelection();
+    if (
+      targetRow >= offset &&
+      targetRow < offset + view.rows.length &&
+      $('grid').__xjyVirtualTable
+    ) {
+      $('grid').__xjyVirtualTable.scrollToIndex(targetRow - offset, 'start');
+      paint();
+      return;
+    }
+    offset = Math.floor(targetRow / SQLITE_WINDOW_LIMIT) * SQLITE_WINDOW_LIMIT;
     refresh();
+    if ($('grid').__xjyVirtualTable) {
+      $('grid').__xjyVirtualTable.scrollToIndex(targetRow - offset, 'start');
+      paint();
+    }
   }
   if ($('firstpage')) $('firstpage').onclick = () => gotoPage(1);
   if ($('lastpage'))
@@ -10329,16 +13855,8 @@ safe-buffer/index.js:
       }
     };
   }
-  $('previous').onclick = () => {
-    offset = Math.max(0, offset - 100);
-    clearSelection();
-    refresh();
-  };
-  $('next').onclick = () => {
-    offset += 100;
-    clearSelection();
-    refresh();
-  };
+  $('previous').onclick = () => gotoPage(currentSqlitePage() - 1);
+  $('next').onclick = () => gotoPage(currentSqlitePage() + 1);
   let dragMode = null,
     rowDragAnchor = null,
     colDragAnchor = null,
@@ -10961,6 +14479,153 @@ safe-buffer/index.js:
           '只导出当前表的数据；NULL 转为空字符串（与原空字符串无法区分），BLOB 转为 0x 开头的十六进制文字。',
         ],
         convert: (to, options) => ExplorerConvert.table(records, to, options),
+      };
+    },
+  });
+  let sqliteDiffSnap = null;
+  function readSqliteTable(tableName) {
+    const first = doc.read(tableName, { limit: 1 });
+    const headers = first.meta.columns.map((c) => c.name);
+    const rows = [];
+    const rawRows = [];
+    for (let off = 0; off < first.count; off += 500) {
+      const part = doc.read(tableName, { offset: off, limit: 500 });
+      for (const r of part.rows) {
+        rawRows.push(r);
+        rows.push(
+          r.values.map((c) =>
+            c.type === 'null' ? '' : c.type === 'blob' ? '0x' + c.value : String(c.value ?? ''),
+          ),
+        );
+      }
+    }
+    return {
+      name: `${doc.filename} · ${tableName}`,
+      headers,
+      rows,
+      rawRows,
+      meta: first.meta,
+    };
+  }
+  function inferSqliteTypedValue(raw, declared = '') {
+    const s = String(raw ?? '');
+    if (s === '') return { type: 'null', value: '' };
+    const decl = String(declared || '').toUpperCase();
+    if (/INT/.test(decl) && /^[+-]?\d+$/.test(s)) return { type: 'integer', value: s };
+    if (/(REAL|FLOA|DOUB|NUM|DEC)/.test(decl) && /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/.test(s))
+      return { type: 'real', value: s };
+    return { type: 'text', value: s };
+  }
+  globalThis.ExplorerTableDiffUI?.attach({
+    after: $('convertbtn') || $('download'),
+    report,
+    snapshot: () => {
+      if (!doc || !table) throw Error('请先打开数据库并选择表');
+      if (!cellEditor.finish()) throw Error('请先完成当前单元格编辑');
+      const cur = readSqliteTable(table);
+      sqliteDiffSnap = {
+        table,
+        revision: doc.revision,
+        headers: cur.headers,
+        rawRows: cur.rawRows,
+        meta: cur.meta,
+      };
+      const peerTables = doc
+        .tables()
+        .filter((t) => t.name !== table)
+        .map((t) => ({
+          id: t.name,
+          label: `表：${t.name}`,
+          load: () => readSqliteTable(t.name),
+        }));
+      return {
+        name: cur.name,
+        headers: cur.headers,
+        rows: cur.rows,
+        canMerge: Boolean(cur.meta.writable),
+        mergeHint: cur.meta.reason || '',
+        peerTables,
+      };
+    },
+    applyMerge: (plan) => {
+      if (!sqliteDiffSnap || sqliteDiffSnap.table !== table || sqliteDiffSnap.revision !== doc.revision) {
+        throw Error('对比期间数据表已变动，请重新对比后再合并。');
+      }
+      const { headers, rawRows, meta } = sqliteDiffSnap;
+      const colIndexMap = new Map(headers.map((h, i) => [h, i]));
+      for (const u of plan.updates) {
+        const rowObj = rawRows[u.leftIndex];
+        if (!rowObj) continue;
+        const changes = [];
+        for (const ch of u.changes) {
+          const idx = colIndexMap.get(ch.column);
+          if (idx === undefined) continue;
+          const colMeta = meta.columns[idx];
+          if (colMeta?.generated) continue;
+          changes.push({
+            index: idx,
+            value: inferSqliteTypedValue(ch.value, colMeta?.declared),
+          });
+        }
+        if (changes.length) doc.editRow(table, rowObj, changes);
+      }
+      if (plan.deletes.length) {
+        const rowsToDel = plan.deletes.map((d) => rawRows[d.leftIndex]).filter(Boolean);
+        if (rowsToDel.length) doc.remove(table, rowsToDel);
+      }
+      for (const ins of plan.inserts) {
+        const values = Object.create(null);
+        meta.columns.forEach((col) => {
+          if (col.generated) return;
+          if (Object.prototype.hasOwnProperty.call(ins.valuesByColumn, col.name)) {
+            values[col.name] = inferSqliteTypedValue(ins.valuesByColumn[col.name], col.declared);
+          }
+        });
+        doc.insert(table, values);
+      }
+      clearSelection();
+      refresh();
+    },
+  });
+  globalThis.ExplorerPrivacyMaskUI?.attach({
+    after: $('tablediffbtn') || $('download'),
+    report,
+    runMask: (opts) => {
+      if (!doc || !table) throw Error('请先打开数据库并选择表');
+      if (!cellEditor.finish()) throw Error('请先完成当前单元格编辑');
+      const session = ExplorerPrivacyMask.createSession(opts);
+      const cur = readSqliteTable(table);
+      const masked = session.maskTable(cur.headers, cur.rows);
+      const lines = [
+        CsvCore.rowText(masked.headers, ','),
+        ...masked.rows.map((r) => CsvCore.rowText(r, ',')),
+      ];
+      const base = doc.filename.replace(/\.[^.]+$/, '');
+      const safeTable = table.replace(/[<>:"/\\|?*]/g, '_');
+      return {
+        filename: `${base}_${safeTable}.masked.csv`,
+        data: '\uFEFF' + lines.join('\r\n') + '\r\n',
+        mime: 'text/csv;charset=utf-8',
+        session,
+      };
+    },
+    runRestore: (mapping) => {
+      if (!doc || !table) throw Error('请先打开数据库并选择表');
+      if (!cellEditor.finish()) throw Error('请先完成当前单元格编辑');
+      const session = ExplorerPrivacyMask.createRestoreSession(mapping);
+      const cur = readSqliteTable(table);
+      const restored = session.restoreTable(cur.headers, cur.rows);
+      const lines = [
+        CsvCore.rowText(restored.headers, ','),
+        ...restored.rows.map((r) => CsvCore.rowText(r, ',')),
+      ];
+      const base = doc.filename.replace(/\.[^.]+$/, '');
+      const safeTable = table.replace(/[<>:"/\\|?*]/g, '_');
+      return {
+        filename: `${base}_${safeTable}.restored.csv`,
+        data: '\uFEFF' + lines.join('\r\n') + '\r\n',
+        mime: 'text/csv;charset=utf-8',
+        session,
       };
     },
   });
@@ -12567,6 +16232,11 @@ safe-buffer/index.js:
     open: openFile,
     openCsv: openCsvFile,
   };
+  if (globalThis.ExplorerFileRouter) {
+    ExplorerFileRouter.consume('sqlite', (file, handle) => openFile(file, handle)).catch((e) =>
+      report(e.message),
+    );
+  }
 })();
 </script>
   <script type="text/plain" id="sqlite-license">MIT license
