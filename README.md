@@ -62,7 +62,7 @@
 
 - **下载页面**：[https://xjyeditor.com/zh/windows/](https://xjyeditor.com/zh/windows/)（或直接下载本仓库中的 [`XJYEditorHelper.exe`](./XJYEditorHelper.exe)）
 - **当前版本**：`0.4.1`（大小：`6.7 MB`）
-- **SHA-256**：`885874cf33ad578fe2373c2c3de6cd2fffa803089d8ec1ccf385368b494b949f`
+- **SHA-256**：`650cb68e26117bcb074d0b567ae20ae448014a8cddce03b2c013598b8dc84d01`
 
 ---
 

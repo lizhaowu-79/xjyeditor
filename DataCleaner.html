@@ -719,6 +719,7 @@ header .language-picker {
         <a href="index.html" data-offline-href="XJYEditor.html">XJY 编辑器</a>
         <a href="csv.html" data-offline-href="CSVEditor.html">CSV 编辑器</a>
         <a href="sqlite.html" data-offline-href="SQLiteEditor.html">SQLite 编辑器</a>
+        <a href="duckdb.html" data-offline-href="duckdb.html">DuckDB</a>
         <a href="excel.html" data-offline-href="ExcelEditor.html">Excel 编辑器</a>
         <a href="#feedback" data-open-feedback>反馈</a>
         <a href="help.html" data-offline-href="XJYHelp.html" target="_blank" rel="noopener">帮助</a>
@@ -737,6 +738,7 @@ header .language-picker {
       <button id="importRecipeBtn">导入配方 JSON</button>
       <input id="recipeInput" type="file" accept=".json" hidden />
       <button id="exportRecipeBtn" disabled>导出配方 JSON</button>
+      <button id="copyCliBtn" disabled title="复制可直接在终端或 CI 中运行的离线 xjy clean CLI 命令">⌨ 复制 CLI 命令</button>
       <button id="apiConfigBtn">Pro / API 设置</button>
       <span class="spacer"></span>
       <button id="runBtn" class="primary" disabled>▶ 运行清洗</button>
@@ -4478,6 +4480,294 @@ EOD`}return{to_workbook:a,to_sheet:t,from_sheet:s}})(),eo=(function(){function e
   };
 });
 </script>
+    <script>/* Zero-export in-browser cross-tool data handoff (IndexedDB + localStorage fallback).
+ * Allows sending tables/datasets seamlessly between CSV, Excel, SQLite, DuckDB, and Data Cleaner. */
+(function (g) {
+  'use strict';
+
+  const DB_NAME = 'xjy-editor-handoff-v1';
+  const STORE_NAME = 'transfers';
+  const LS_PREFIX = 'xjy-handoff-';
+  const TTL_MS = 30 * 60 * 1000;
+
+  const getLoc = () => {
+    const l = (g.XJYI18n?.locale || document.documentElement?.lang || '').toLowerCase();
+    if (l.startsWith('en')) return 'en';
+    if (l.startsWith('ja')) return 'ja';
+    if (l.includes('tw') || l.includes('hk') || l.includes('hant')) return 'zh-TW';
+    return 'zh-CN';
+  };
+
+  const COPY = {
+    'zh-CN': {
+      toCleaner: '✦ 送到清洗台',
+      toCleanerTitle: '无需导出文件，直接将当前数据发送到 Data Cleaner 清洗工作台',
+      toDuckdb: '🦆 SQL 分析',
+      toDuckdbTitle: '无需导出文件，直接将当前数据发送到 DuckDB 工作台做 SQL 查询与图表',
+      toCsv: '↗ 在 CSV 编辑器打开',
+      toCsvTitle: '无需导出文件，直接在 CSV 编辑器中精细编辑当前清洗结果',
+      sending: '正在跨工具传递数据…',
+      sent: (target) => `已在新标签页打开 ${target}（100% 本地传递，零上传）`,
+      popupBlocked: '浏览器拦截了新标签页弹窗，请在地址栏允许弹窗后重试。',
+    },
+    'zh-TW': {
+      toCleaner: '✦ 送至清洗台',
+      toCleanerTitle: '無需匯出檔案，直接將目前資料送往 Data Cleaner 清洗工作台',
+      toDuckdb: '🦆 SQL 分析',
+      toDuckdbTitle: '無需匯出檔案，直接將目前資料送往 DuckDB 工作台進行 SQL 查詢與圖表',
+      toCsv: '↗ 在 CSV 編輯器開啟',
+      toCsvTitle: '無需匯出檔案，直接在 CSV 編輯器中精細編輯目前清洗結果',
+      sending: '正在跨工具傳遞資料…',
+      sent: (target) => `已於新分頁開啟 ${target}（100% 本機傳遞，零上傳）`,
+      popupBlocked: '瀏覽器攔截了新分頁彈窗，請允許彈窗後重試。',
+    },
+    ja: {
+      toCleaner: '✦ クリーニングへ送る',
+      toCleanerTitle: 'ファイル出力なしで現在のデータを Data Cleaner へ直接送信',
+      toDuckdb: '🦆 SQL 分析',
+      toDuckdbTitle: 'ファイル出力なしで現在のデータを DuckDB ワークベンチへ直接送信',
+      toCsv: '↗ CSV エディターで開く',
+      toCsvTitle: 'ファイル出力なしで現在の結果を CSV エディターで開く',
+      sending: 'ツール間データ転送中…',
+      sent: (target) => `新しいタブで ${target} を開きました（100% ローカル転送）`,
+      popupBlocked: 'ポップアップがブロックされました。許可して再試行してください。',
+    },
+    en: {
+      toCleaner: '✦ Send to Cleaner',
+      toCleanerTitle: 'Transfer current data directly to Data Cleaner without exporting a file',
+      toDuckdb: '🦆 SQL in DuckDB',
+      toDuckdbTitle: 'Transfer current data directly to DuckDB Workbench for SQL & charts',
+      toCsv: '↗ Open in CSV Editor',
+      toCsvTitle: 'Open cleaned result directly in CSV Editor without exporting',
+      sending: 'Transferring data locally…',
+      sent: (target) => `Opened ${target} in a new tab (100% local transfer, zero upload)`,
+      popupBlocked: 'Pop-up was blocked by the browser. Please allow pop-ups and try again.',
+    },
+  };
+  const msg = () => COPY[getLoc()] || COPY['zh-CN'];
+
+  function openDb() {
+    return new Promise((resolve, reject) => {
+      if (!g.indexedDB) return reject(new Error('IndexedDB unavailable'));
+      const req = g.indexedDB.open(DB_NAME, 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(STORE_NAME)) {
+          db.createObjectStore(STORE_NAME, { keyPath: 'id' });
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error || new Error('IndexedDB open failed'));
+    });
+  }
+
+  async function putRecord(record) {
+    try {
+      const db = await openDb();
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction(STORE_NAME, 'readwrite');
+        const store = tx.objectStore(STORE_NAME);
+        // Clean up expired items opportunistically
+        const curReq = store.openCursor();
+        const now = Date.now();
+        curReq.onsuccess = () => {
+          const cur = curReq.result;
+          if (!cur) return;
+          if (now - (cur.value?.createdAt || 0) > TTL_MS) cur.delete();
+          cur.continue();
+        };
+        store.put(record);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+      db.close();
+      return;
+    } catch (_) {
+      // Fallback to localStorage for environments without IndexedDB
+      localStorage.setItem(LS_PREFIX + record.id, JSON.stringify(record));
+    }
+  }
+
+  async function takeRecord(id) {
+    try {
+      const db = await openDb();
+      const rec = await new Promise((resolve, reject) => {
+        const tx = db.transaction(STORE_NAME, 'readwrite');
+        const store = tx.objectStore(STORE_NAME);
+        const getReq = store.get(id);
+        getReq.onsuccess = () => {
+          const val = getReq.result || null;
+          if (val) store.delete(id);
+          resolve(val);
+        };
+        getReq.onerror = () => reject(getReq.error);
+      });
+      db.close();
+      if (rec) return rec;
+    } catch (_) {}
+    try {
+      const raw = localStorage.getItem(LS_PREFIX + id);
+      if (raw) {
+        localStorage.removeItem(LS_PREFIX + id);
+        return JSON.parse(raw);
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  function makeId() {
+    const rand = Math.random().toString(36).slice(2, 10);
+    return `${Date.now().toString(36)}_${rand}`;
+  }
+
+  const TARGET_URLS = {
+    cleaner: {
+      web: 'cleaner.html',
+      pretty: '/app/cleaner',
+      offline: 'DataCleaner.html',
+      label: 'Data Cleaner',
+    },
+    duckdb: {
+      web: 'duckdb.html',
+      pretty: '/app/duckdb',
+      offline: 'duckdb.html',
+      label: 'DuckDB Workbench',
+    },
+    csv: { web: 'csv.html', pretty: '/app/csv', offline: 'CSVEditor.html', label: 'CSV Editor' },
+  };
+
+  function resolveTargetUrl(target, handoffId) {
+    const spec = TARGET_URLS[target];
+    if (!spec) throw new Error('Unknown handoff target: ' + target);
+    const isFile = location.protocol === 'file:';
+    const isPrettyApp = !isFile && /^\/app(?:\/|$)/.test(location.pathname);
+    const base = isFile ? spec.offline : isPrettyApp ? spec.pretty : spec.web;
+    const sep = base.includes('?') ? '&' : '?';
+    return `${base}${sep}handoff=${encodeURIComponent(handoffId)}`;
+  }
+
+  function escapeCsvCell(v) {
+    const s = String(v ?? '');
+    return /[",\r\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+  }
+
+  function tableToCsv(headers, rows) {
+    const lines = [
+      headers.map(escapeCsvCell).join(','),
+      ...rows.map((r) => headers.map((_, i) => escapeCsvCell(r[i])).join(',')),
+    ];
+    return '\uFEFF' + lines.join('\r\n') + '\r\n';
+  }
+
+  async function sendTo(target, payload, { report } = {}) {
+    const id = makeId();
+    const name = String(payload?.name || 'dataset.csv');
+    const csvText =
+      typeof payload?.csvText === 'string'
+        ? payload.csvText
+        : Array.isArray(payload?.headers) && Array.isArray(payload?.rows)
+          ? tableToCsv(payload.headers, payload.rows)
+          : '';
+    if (!csvText && typeof payload?.text !== 'string') {
+      throw new Error('没有可传递的数据');
+    }
+    const record = {
+      id,
+      createdAt: Date.now(),
+      target,
+      source: payload?.source || 'xjy',
+      name,
+      format: payload?.format || 'csv',
+      csvText: csvText || payload.text,
+      presetSteps: Array.isArray(payload?.presetSteps) ? payload.presetSteps : null,
+    };
+    await putRecord(record);
+    const url = resolveTargetUrl(target, id);
+    const win = g.open(url, '_blank', 'noopener');
+    if (!win) {
+      // Fallback: navigate only if user allows, or report blocked popup
+      report?.(msg().popupBlocked);
+      return { id, url, opened: false };
+    }
+    report?.(msg().sent(TARGET_URLS[target]?.label || target));
+    return { id, url, opened: true };
+  }
+
+  async function consumeInbound(onReceive) {
+    let id = '';
+    try {
+      const sp = new URLSearchParams(location.search);
+      id = (sp.get('handoff') || '').trim();
+    } catch (_) {}
+    if (!id) return null;
+    const rec = await takeRecord(id);
+    // Clean URL query so reload does not re-trigger
+    try {
+      const u = new URL(location.href);
+      u.searchParams.delete('handoff');
+      history.replaceState(null, '', u.pathname + u.search + u.hash);
+    } catch (_) {}
+    if (rec && typeof onReceive === 'function') {
+      await onReceive(rec);
+    }
+    return rec;
+  }
+
+  function attachSendButtons(config) {
+    if (!config?.after || !Array.isArray(config.targets) || !config.targets.length) return [];
+    const buttons = [];
+    let anchor = config.after;
+    const M = msg();
+    const specMap = {
+      cleaner: {
+        id: config.idPrefix ? `${config.idPrefix}cleaner` : 'sendcleanerbtn',
+        text: M.toCleaner,
+        title: M.toCleanerTitle,
+      },
+      duckdb: {
+        id: config.idPrefix ? `${config.idPrefix}duckdb` : 'sendduckdbbtn',
+        text: M.toDuckdb,
+        title: M.toDuckdbTitle,
+      },
+      csv: {
+        id: config.idPrefix ? `${config.idPrefix}csv` : 'sendcsvbtn',
+        text: M.toCsv,
+        title: M.toCsvTitle,
+      },
+    };
+    for (const target of config.targets) {
+      const sp = specMap[target];
+      if (!sp) continue;
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.id = sp.id;
+      btn.textContent = sp.text;
+      btn.title = sp.title;
+      if (config.disabled) btn.disabled = true;
+      btn.onclick = async () => {
+        try {
+          const payload = await config.getPayload(target);
+          await sendTo(target, payload, { report: config.report });
+        } catch (err) {
+          config.report?.(err?.message || String(err));
+        }
+      };
+      anchor.after(btn);
+      anchor = btn;
+      buttons.push(btn);
+    }
+    return buttons;
+  }
+
+  g.ExplorerHandoff = {
+    sendTo,
+    consumeInbound,
+    attachSendButtons,
+    tableToCsv,
+    resolveTargetUrl,
+  };
+})(typeof globalThis !== 'undefined' ? globalThis : window);
+</script>
     <script>/* Offline pages sit beside their standalone editor files. */
 (function () {
   'use strict';
@@ -4853,6 +5143,7 @@ EOD`}return{to_workbook:a,to_sheet:t,from_sheet:s}})(),eo=(function(){function e
     importRecipeBtn: $('importRecipeBtn'),
     recipeInput: $('recipeInput'),
     exportRecipeBtn: $('exportRecipeBtn'),
+    copyCliBtn: $('copyCliBtn'),
     apiConfigBtn: $('apiConfigBtn'),
     tierBadge: $('tierBadge'),
     apiDialog: $('apiDialog'),
@@ -5533,6 +5824,7 @@ EOD`}return{to_workbook:a,to_sheet:t,from_sheet:s}})(),eo=(function(){function e
         : `${state.steps.length} / ${FREE_MAX_STEPS} 步骤`;
     els.clearStepsBtn.disabled = state.steps.length === 0;
     els.exportRecipeBtn.disabled = state.steps.length === 0;
+    if (els.copyCliBtn) els.copyCliBtn.disabled = state.steps.length === 0;
 
     if (!state.steps.length) {
       const empty = document.createElement('div');
@@ -5721,6 +6013,38 @@ EOD`}return{to_workbook:a,to_sheet:t,from_sheet:s}})(),eo=(function(){function e
     }
   }
 
+  function buildCliCommand() {
+    const ext = state.format === 'json' ? 'json' : state.format === 'xlsx' ? 'xlsx' : 'csv';
+    const inName = state.filename || `input.${ext}`;
+    const outName = inName.replace(/(\.[^.]+)?$/, `.cleaned.${ext === 'xlsx' ? 'csv' : ext}`);
+    const hasPro = state.steps.some((s) => C.getRuleMeta(s.op)?.tier === 'pro');
+    const parts = [`xjy clean "${inName}"`, '--recipe cleaner-pipeline.json', `--out "${outName}"`];
+    if (hasPro) parts.push('--license ~/.xjy-license');
+    return parts.join(' ');
+  }
+
+  async function copyText(text) {
+    if (navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(text);
+        return true;
+      } catch (_) {}
+    }
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.left = '-9999px';
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand('copy');
+      ta.remove();
+      return ok;
+    } catch (_) {
+      return false;
+    }
+  }
+
   function renderReport() {
     els.dropZone.hidden = true;
     els.tableContainer.hidden = true;
@@ -5737,6 +6061,16 @@ EOD`}return{to_workbook:a,to_sheet:t,from_sheet:s}})(),eo=(function(){function e
     const repPre = document.createElement('pre');
     repPre.textContent = JSON.stringify(state.result.report, null, 2);
     els.reportContainer.appendChild(repPre);
+
+    const hCli = document.createElement('h3');
+    hCli.style.margin = '4px 0 0';
+    hCli.textContent = '离线 CLI 自动化命令（零上传，适合定时任务 / CI 批处理）';
+    els.reportContainer.appendChild(hCli);
+
+    const cliCmd = buildCliCommand();
+    const cliPre = document.createElement('pre');
+    cliPre.textContent = cliCmd;
+    els.reportContainer.appendChild(cliPre);
 
     const h2 = document.createElement('h3');
     h2.style.margin = '4px 0 0';
@@ -5814,6 +6148,7 @@ EOD`}return{to_workbook:a,to_sheet:t,from_sheet:s}})(),eo=(function(){function e
     const hasData = Boolean(state.dataset && state.dataset.columns.length);
     els.runBtn.disabled = !hasData || state.steps.length === 0;
     els.exportRecipeBtn.disabled = state.steps.length === 0;
+    if (els.copyCliBtn) els.copyCliBtn.disabled = state.steps.length === 0;
   }
 
   function loadDataset(ds, filename, format) {
@@ -6149,6 +6484,19 @@ EOD`}return{to_workbook:a,to_sheet:t,from_sheet:s}})(),eo=(function(){function e
     );
   });
 
+  if (els.copyCliBtn) {
+    els.copyCliBtn.addEventListener('click', async () => {
+      if (!state.steps.length) return;
+      const cmd = buildCliCommand();
+      const ok = await copyText(cmd);
+      setStatus(
+        ok
+          ? `已复制 CLI 自动化命令：${cmd}（搭配「导出配方 JSON」即可离线批处理）`
+          : `CLI 命令：${cmd}`,
+      );
+    });
+  }
+
   els.importRecipeBtn.addEventListener('click', () => els.recipeInput.click());
   els.recipeInput.addEventListener('change', async (e) => {
     const file = e.target.files && e.target.files[0];
@@ -6266,7 +6614,35 @@ EOD`}return{to_workbook:a,to_sheet:t,from_sheet:s}})(),eo=(function(){function e
         };
       },
     }) || null;
-  window.DataCleaner = { state, inboundFC };
+  globalThis.ExplorerHandoff?.attachSendButtons({
+    after: els.exportCleanBtn,
+    targets: ['duckdb', 'csv'],
+    report: (msg) => setStatus(msg),
+    getPayload: () => {
+      const ds = state.result?.cleaned || state.dataset;
+      if (!ds) throw new Error('请先打开文件或载入示例数据');
+      const base = (state.filename || 'cleaned').replace(/\.[^.]+$/, '');
+      return {
+        source: 'cleaner',
+        name: `${base}.cleaned.csv`,
+        format: 'csv',
+        csvText: C.toCsv(ds),
+      };
+    },
+  });
+
+  globalThis.ExplorerHandoff?.consumeInbound(async (rec) => {
+    const file = new File([rec.csvText || ''], rec.name || 'handoff.csv', { type: 'text/csv' });
+    await handleFile(file);
+    if (Array.isArray(rec.presetSteps) && rec.presetSteps.length) {
+      state.steps = [];
+      for (const s of rec.presetSteps) addStep(s.op, s.columns, s.params);
+      renderPipeline();
+    }
+    setStatus(`已从 ${rec.source || '其他工作台'} 零导出载入 ${file.name}（100% 本地传递）`);
+  });
+
+  window.DataCleaner = { state, inboundFC, buildCliCommand };
 
   // Drag & Drop support
   document.addEventListener('dragover', (e) => {
